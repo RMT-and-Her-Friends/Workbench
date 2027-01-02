@@ -138,7 +138,7 @@ window.workspaceStore = (() => {
     if (step.disabled!==m.off) edits.disabled=!!m.off
     if (step.breakpoint!==m.bp) edits.breakpoint=!!m.bp
     if (step.note!==m.note) edits.note=m.note??null
-    return {id,raw:original?.raw??JSON.stringify(step),edits}
+    return {id,copyPath:m.copyPath,raw:original?.raw??JSON.stringify(step),edits}
   }
   const bins = new WeakMap()
   let source, revision, last, lastPrefs, pending, ready = false
@@ -236,6 +236,7 @@ window.workspaceStore = (() => {
     for (const [source,i] of dict) {
       bind(i,crypto.randomUUID(),true)
       copySources.set(i,copySources.get(source))
+      for (const [, ,meta] of db[i].s??[]) (meta.copyPath??=[]).push(copies.length)
     }
     copies.push(Object.fromEntries([...dict].map(([from,to])=>[keys.get(from),keys.get(to)])))
   }

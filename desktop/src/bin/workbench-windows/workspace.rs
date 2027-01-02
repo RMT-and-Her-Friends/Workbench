@@ -18,6 +18,8 @@ impl Store {
 // 原始指令以 JSON 文本穿过 WebView，避免插件参数中的 64 位整数被 JS 舍入。
 #[derive(Deserialize)]
 struct Instruction {
+    #[serde(default, rename = "copyPath")]
+    copy_path: Vec<usize>,
     raw: String,
     id: String,
     #[serde(default)]
@@ -41,7 +43,7 @@ fn renew_children(step: &mut Value, root: &str, count: &mut usize) {
     }
 }
 
-fn assemble(rows: Vec<Instruction>) -> Result<Value, String> {
+fn assemble(rows: Vec<Instruction>, copies: &[HashMap<String, String>]) -> Result<Value, String> {
     let mut seen = HashSet::new();
     let mut steps = Vec::with_capacity(rows.len());
     for row in rows {
@@ -105,6 +107,9 @@ fn assemble(rows: Vec<Instruction>) -> Result<Value, String> {
             } else {
                 step[key] = value;
             }
+        }
+        for index in row.copy_path {
+            redirect_step(&mut step, copies.get(index).ok_or("缺少复制来源")?);
         }
         steps.push(step);
     }
@@ -186,29 +191,34 @@ pub struct Changes {
     workspace: Value,
 }
 
-fn redirect_copy(row: &mut Value, ids: &HashMap<String, String>, fresh: bool) {
-    fn redirect(value: Option<&mut Value>, ids: &HashMap<String, String>) {
-        if let Some(Value::String(id)) = value {
-            if let Some(target) = ids.get(id) {
-                id.clone_from(target);
-            }
+fn redirect(value: Option<&mut Value>, ids: &HashMap<String, String>) {
+    if let Some(Value::String(id)) = value {
+        if let Some(target) = ids.get(id) {
+            id.clone_from(target);
         }
     }
-    fn steps(list: &mut Value, ids: &HashMap<String, String>) {
-        for step in list.as_array_mut().into_iter().flatten() {
-            redirect(step.get_mut("callee"), ids);
-            for key in ["children", "alternates"] {
-                if let Some(block) = step.get_mut(key) {
-                    steps(block, ids);
-                }
-            }
+}
+fn redirect_step(step: &mut Value, ids: &HashMap<String, String>) {
+    redirect(step.get_mut("callee"), ids);
+    for key in ["children", "alternates"] {
+        for child in step
+            .get_mut(key)
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            redirect_step(child, ids);
         }
     }
-    if let Some(list) = row.get_mut("steps") {
-        steps(list, ids);
-    }
-    if !fresh {
-        return;
+}
+fn redirect_copy(row: &mut Value, ids: &HashMap<String, String>) {
+    for step in row
+        .get_mut("steps")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        redirect_step(step, ids);
     }
     for key in ["onStart", "onEnd", "onStop"] {
         redirect(row.get_mut(key), ids);
@@ -258,7 +268,7 @@ fn merge(mut doc: Value, changes: Changes) -> Result<Value, String> {
             }
         }
     }
-    // 同一会话的原始指令仍引用源标识，每次保存都按复制顺序重定向。
+    // 条目配置仅在创建时重定向。指令在会话中可跨条目粘贴，单独按自身复制顺序重定向。
     let mut paths = HashMap::<&str, Vec<_>>::new();
     for group in &changes.copies {
         for (source, target) in group {
@@ -290,16 +300,18 @@ fn merge(mut doc: Value, changes: Changes) -> Result<Value, String> {
                 json!({"id":entry.id,"kind":entry.kind,"steps":[],"parent":null})
             }
         };
+        if !old.contains_key(&entry.id) {
+            if let Some(path) = paths.get(entry.id.as_str()) {
+                for group in path {
+                    redirect_copy(&mut row, group);
+                }
+            }
+        }
         if let Some(instructions) = entry.instructions {
             if entry.kind != "macro" {
                 return Err("文件夹不能保存指令".into());
             }
-            row["steps"] = assemble(instructions)?;
-        }
-        if let Some(path) = paths.get(entry.id.as_str()) {
-            for group in path {
-                redirect_copy(&mut row, group, !old.contains_key(&entry.id));
-            }
+            row["steps"] = assemble(instructions, &changes.copies)?;
         }
         if let Some(enabled) = entry.enabled {
             row["enabled"] = json!(enabled);
@@ -413,6 +425,19 @@ mod tests {
     }
 
     #[test]
+    fn pasted_call_keeps_copy_target() {
+        let item = json!({"id":"c","kind":"macro","name":"粘贴目标","steps":[]});
+        let step = json!({"id":"s","kind":"call","callee":"b"});
+        let patch = json!({"items":[{"id":"c","name":"粘贴目标","kind":"macro","instructions":[{"id":"s","raw":step.to_string(),"copyPath":[0]}]}],"copies":[{"a":"a2","b":"b2"}],"trash":[],"workspace":{}});
+        let saved = merge(
+            json!({"items":[item],"trash":[]}),
+            serde_json::from_value(patch).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["items"][0]["steps"][0]["callee"], "b2");
+    }
+
+    #[test]
     fn mouse_edits_keep_hidden_parameters() {
         let rows = json!([
             {"id":"c","raw":json!({"id":"c","kind":"click","value":"1,2","extra":9007199254740993_u64}).to_string(),
@@ -420,7 +445,7 @@ mod tests {
             {"id":"s","raw":json!({"id":"s","kind":"scroll","value":"$位置","horizontal":true}).to_string(),
              "edits":{"delta":"-3","horizontal":false}}
         ]);
-        let saved = assemble(serde_json::from_value(rows).unwrap()).unwrap();
+        let saved = assemble(serde_json::from_value(rows).unwrap(), &[]).unwrap();
         assert_eq!(
             saved,
             json!([
@@ -466,7 +491,7 @@ mod tests {
         );
         let mut duplicate = rows;
         duplicate[2]["id"] = json!("w");
-        assert!(assemble(serde_json::from_value(duplicate).unwrap()).is_err());
+        assert!(assemble(serde_json::from_value(duplicate).unwrap(), &[]).is_err());
     }
 
     #[test]
