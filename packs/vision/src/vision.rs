@@ -289,9 +289,11 @@ pub fn match_frame(
     cancelled: &AtomicBool,
 ) -> Result<Value, String> {
     for image in [frame, template] {
-        if image.width == 0 || image.height == 0 ||
-            u64::from(image.width) * u64::from(image.height) > 32_000_000 ||
-            image.rgba.len() != image.width as usize * image.height as usize * 4 {
+        if image.width == 0
+            || image.height == 0
+            || u64::from(image.width) * u64::from(image.height) > 32_000_000
+            || image.rgba.len() != image.width as usize * image.height as usize * 4
+        {
             return Err(INVALID.into());
         }
     }

@@ -353,7 +353,9 @@ pub fn selector_at(x: i32, y: i32) -> Option<Value> {
     let _dpi = PixelContext::enter().ok()?;
     let hwnd = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
     let target = identity(hwnd)?;
-    Some(json!({"title":display_title(&target.title),"class":target.class,"process":target.process}))
+    Some(
+        json!({"title":display_title(&target.title),"class":target.class,"process":target.process}),
+    )
 }
 
 /// One local sample for all hotkey rules. This id is only for tracking
