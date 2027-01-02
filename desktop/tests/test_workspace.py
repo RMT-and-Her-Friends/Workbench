@@ -223,6 +223,16 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("已停用", self.run_js("document.querySelector('main').innerText"))
 
     @unittest.skipUnless(native, "持久化只在工作台验证")
+    def test_manual_order(self):
+        self.run_js("cmRoot();cm.sel=cmRows();cmOp('复制',-1);cmCommit();true")
+        self.run_js("""cm.drag=[cmRows()[1]];
+            cmDrop({preventDefault(){},currentTarget:{dataset:{drop:'before'}}},cmRows()[0]);true""")
+        first = "db[cmRows()[0]].n"
+        self.assertEqual(self.run_js(first), "我的自动化 (2)")
+        self.restart()
+        self.assertEqual(self.run_js(first), "我的自动化 (2)")
+
+    @unittest.skipUnless(native, "持久化只在工作台验证")
     def test_copy_tree(self):
         self.run_js("cmRoot();cm.sel=cmRows();cmOp('复制',-1);cmCommit();true")
         self.restart()

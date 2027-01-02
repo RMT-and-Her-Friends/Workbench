@@ -158,6 +158,7 @@ window.workspaceStore = (() => {
       const i = add(row.name,-1,macro?3:-1,macro?'手动':'')
       bind(i,row.id,true)
       copySources.set(i,row.id)
+      if (Number.isInteger(layout.ranks?.[row.id])) db[i].rank = layout.ranks[row.id]
       db[i].on = row.enabled!==false
       db[i].fold = w.folded?.includes(row.id) ?? false
       if (macro) {
@@ -245,8 +246,9 @@ window.workspaceStore = (() => {
       binPins[key] = toKeys(bin.pins)
       trash.push({id:key,roots:toKeys(roots),items:bin.all.filter(i=>real.has(i)).map(entry)})
     }
-    const right = {}, positions = {}
+    const right = {}, positions = {}, ranks = {}
     for (const [i,key] of keys) {
+      if (real.has(i) && Number.isInteger(db[i].rank)) ranks[key] = db[i].rank
       if (workRails[i]) right[key] = !workRails[i].hidden
       if (wsPositions[i]) positions[key] = wsPositions[i]
     }
@@ -256,7 +258,7 @@ window.workspaceStore = (() => {
       folded:toKeys(items.filter(i=>db[i].fold)), left:!hiddenLeft,
       leftWidth:widths.left||null,rightWidth:widths.right||null,
       layoutA:{auto:wsAuto,tabPins:toKeys(wsPins),closed:toKeys(wsClosed),
-        pinned:toKeys(pinned),positions,right,binPins}
+        pinned:toKeys(pinned),positions,right,binPins,ranks}
     }
     if (keys.has(id)) workspace.right = !railState().hidden
     return {items:items.map(entry),trash,workspace,copies}
