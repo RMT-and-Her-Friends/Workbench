@@ -18,6 +18,19 @@ with tempfile.TemporaryDirectory(dir=target, prefix="插件测试-") as tmp:
     shutil.copyfile(target / "debug/rmt-desktop.exe", exe)
     plugins = root / "plugins"
     plugins.mkdir()
+    probe = plugins / "test.probe"
+    probe.mkdir()
+    code = root / "probe.rs"
+    code.write_text(r'''
+use std::io::Read;
+fn main() {
+    let mut data = Vec::new();
+    std::io::stdin().read_to_end(&mut data).unwrap();
+    let width = u32::from_be_bytes(data[16..20].try_into().unwrap());
+    println!("{{\"value\":{width}}}");
+}
+''', encoding="utf8")
+    subprocess.run(["rustc", "--edition=2024", code, "-o", probe / "probe.exe"], check=True)
     image = Image.new("RGBA", (760, 220), "white")
     ImageDraw.Draw(image).text((35, 31), "若梦兔工作台 12345678", fill="black",
                                font=ImageFont.truetype("msyh.ttc", 53))
@@ -55,16 +68,12 @@ with tempfile.TemporaryDirectory(dir=target, prefix="插件测试-") as tmp:
         assert count()==0, "Missing plugin should block execution"
         with zipfile.ZipFile(target / "rmt.rapidocr-win-x64.zip") as z:
             assert z.testzip() is None
+            assert not any(Path(name).name in ("node.exe", "main.mjs") for name in z.namelist())
             z.extractall(plugins)
         package = plugins / "rmt.rapidocr"
-        probe = plugins / "test.probe"
-        probe.mkdir()
-        shutil.copyfile(package / "node.exe",probe / "node.exe")
-        (probe / "probe.cjs").write_text(
-            "const data=require('node:fs').readFileSync(0);console.log(JSON.stringify({value:data.readUInt32BE(16)}))")
         entry = dict(id="width",label="测试宽度",section="测试",input="image",output="number")
-        (probe / "plugin.json").write_text(json.dumps(dict(id="test.probe",api=1,executable="node.exe",
-            args=["probe.cjs"],contributes=dict(instructions=[entry]))),encoding="utf8")
+        (probe / "plugin.json").write_text(json.dumps(dict(id="test.probe",api=1,executable="probe.exe",
+            contributes=dict(instructions=[entry]))),encoding="utf8")
         deadline = time.monotonic()+18
         while True:
             row = db.execute("SELECT status,details FROM runs WHERE status!='running' LIMIT 1").fetchone()

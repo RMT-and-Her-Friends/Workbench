@@ -109,24 +109,34 @@ pub fn instruction_catalog() -> Result<Catalog, String> {
         entries: BTreeMap::new(),
         errors: vec![],
     };
-    let root = root()?;
-    if !root.exists() {
-        return Ok(result);
-    }
-    for entry in fs::read_dir(root).map_err(|e| e.to_string())?.flatten() {
-        let dir = entry.path();
-        if !dir.join("plugin.json").is_file() {
+    let bundled = root()?;
+    for root in std::iter::once(bundled.as_path()).chain(crate::data_home::plugins()) {
+        if !root.exists() {
             continue;
         }
-        match read_package(&dir) {
-            Ok(list) => {
-                for item in list {
-                    result.entries.insert(item.info.id.clone(), item.info);
-                }
+        for entry in fs::read_dir(root).map_err(|e| e.to_string())?.flatten() {
+            let dir = entry.path();
+            if root != bundled
+                && bundled
+                    .join(entry.file_name())
+                    .join("plugin.json")
+                    .is_file()
+            {
+                continue;
             }
-            Err(e) => result
-                .errors
-                .push(format!("{} · {e}", entry.file_name().to_string_lossy())),
+            if !dir.join("plugin.json").is_file() {
+                continue;
+            }
+            match read_package(&dir) {
+                Ok(list) => {
+                    for item in list {
+                        result.entries.insert(item.info.id.clone(), item.info);
+                    }
+                }
+                Err(e) => result
+                    .errors
+                    .push(format!("{} · {e}", entry.file_name().to_string_lossy())),
+            }
         }
     }
     Ok(result)
@@ -136,7 +146,12 @@ fn installed(id: &str) -> Result<Installed, String> {
     if !valid_id(package) || !valid_id(local) {
         return Err("插件指令标识无效".into());
     }
-    let dir = root()?.join(package);
+    let mut dir = root()?.join(package);
+    if !dir.join("plugin.json").is_file()
+        && let Some(user) = crate::data_home::plugins()
+    {
+        dir = user.join(package);
+    }
     let entries = read_package(&dir).map_err(|e| format!("插件 {package} 不可用 · {e}"))?;
     entries
         .into_iter()

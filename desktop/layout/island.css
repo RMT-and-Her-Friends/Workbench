@@ -1,0 +1,10 @@
+html,body{margin:0;background:transparent!important;overflow:hidden;width:100%;height:100%}
+#live{position:fixed;inset:0}
+#diShell.tdShell{left:0;top:0;width:100%;height:100%;max-height:none}
+#diShell .tdPanel .diBody{max-height:min(310px,var(--body-limit))}
+#tdWake{position:absolute;inset:0}
+#diShell.tdThin{width:var(--thin-w);height:var(--thin-h)}
+#diShell.tdThin.tdTop,#diShell.tdThin.tdBottom{left:50%;transform:translateX(-50%)}
+#diShell.tdThin.tdLeft,#diShell.tdThin.tdRight{top:50%;transform:translateY(-50%)}
+#diShell.tdThin.tdBottom{top:auto;bottom:0}
+#diShell.tdThin.tdRight{left:auto;right:0}

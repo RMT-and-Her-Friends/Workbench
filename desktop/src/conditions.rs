@@ -183,6 +183,9 @@ static REGISTRY: LazyLock<Registry> = LazyLock::new(|| {
     {
         r.load(dir.join("condition-plugins"));
     }
+    if let Some(dir) = crate::data_home::plugins() {
+        r.load(dir.join("conditions"));
+    }
     r
 });
 

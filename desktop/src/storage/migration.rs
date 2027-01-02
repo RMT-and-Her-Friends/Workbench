@@ -15,7 +15,11 @@ pub(super) fn prepare(db: &Connection, root: &Path, existing: bool) -> Result<i6
 }
 
 fn snapshot(db: &Connection, root: &Path, version: i64) -> Result<(), String> {
-    let dir = root.join("recovery");
+    let dir = if root.file_name().is_some_and(|name| name == ".rmt") {
+        root.join("backups").join("recovery")
+    } else {
+        root.join("recovery")
+    };
     std::fs::create_dir_all(&dir).map_err(error)?;
     let path = dir.join(format!("v{version}-{}.sqlite3", uuid::Uuid::new_v4()));
     let tmp = path.with_extension("partial");
