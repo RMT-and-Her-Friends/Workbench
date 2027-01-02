@@ -1455,7 +1455,7 @@ ${btn('工作区','wsStart()','folder','nav '+(id===wsHome?'on':''))}${btn('新�
 ${btn('全局触发','tfOpen()','key','nav tfEntry')}${btn('运行','rnOpen()','play','nav rnEntry')}${btn('灵动岛<span class="grow"></span><small>'+(Object.keys(activeRuns).length?Object.keys(activeRuns).length+' 项运行中':'')+'</small>','diOpen()','pulse','nav')}
 <div class="tree">${navPrefs.pin&&pinned.length?foldGroup('置顶',pinned.map(i=>leaf(i,0,true)).join('')||'<small>已筛选</small>'):''}
 ${foldGroup(focusOnly?'已启用':'我的内容',list.map(i=>leaf(i)).join('')||wsEmptyNav(),btn('','cmRoot()','folder','bare','管理我的内容')+navSwitch())}${navPrefs.recent?stRecent():''}</div>
-<div class="foot flex">${btn('设置','go(14)','gear','nav grow '+(id===14?'on':''))}${btn('',"gsEdit('theme',document.body.classList.contains('dark')?'浅色':'深色')",'sun','bare','切换深浅外观')}</div>`}
+<div class="foot flex">${btn('设置','go(14)','gear','nav grow '+(id===14?'on':''))}${variant==='A'&&!window.workspaceStore?`<button class="bare skyGlobal" title="切换兔眼会话" aria-label="兔眼" aria-pressed="${!!di.session}" onclick="di.session?skyExit():openRabbitEye()">${I('spark')}</button>`:''}${btn('',"gsEdit('theme',document.body.classList.contains('dark')?'浅色':'深色')",'sun','bare','切换深浅外观')}</div>`}
 let resizing=null,widths={left:0,right:0}
 function fitRails(changed){
 let app=$('#app'),a=$('aside'),p=$('.main>.panel')
@@ -1505,7 +1505,7 @@ let options={
 编辑:[['撤销',macroNow&&'back(false)'],['重做',macroNow&&'back(true)'],['添加指令',macroNow&&'pickStep()'],['查找','search()']],
 视图:[[edNumbers?'✓ 显示行号':'显示行号','edToggleNumbers()'],['切换左侧导航','toggleLeft()'],['显示属性',"rightMode('info')"],['工具侧栏',"openAux('新标签页')"],['AI 助手',"openAux('AI 助手')"],['切换深浅外观',"gsEdit('theme',document.body.classList.contains('dark')?'浅色':'深色')"],['隐藏菜单　Alt','toggleMenus()']],
 运行:[[activeRuns[id]?'停止当前运行':'试运行当前宏',macroNow&&'run(currentId())'],['灵动岛','diOpen(true)'],['停止全部　Esc','stopAll()']],
-帮助:[['快捷键',`dockPanel('快捷键','<p>Ctrl + K　全局搜索</p><p>Ctrl + Shift + P　命令面板</p><p>Alt　切换菜单</p><p>Alt + W　关闭标签页</p><p>Esc　停止全部模拟任务</p>')`],['关于若梦兔',`dockPanel('若梦兔','<p>自动化与工具平台 · 交互原型</p><p>执行、窗口和 AI 建议均为模拟。</p>')`]]}
+帮助:[['快捷键',`dockPanel('快捷键','<p>Ctrl + K　全局搜索</p><p>Ctrl + Shift + P　命令面板</p><p>Alt　切换菜单</p><p>Alt + W　关闭标签页</p><p>Esc　停止全部模拟任务</p>')`],['关于若梦兔',`dockPanel('若梦兔','<p>若梦兔工作台</p><p>指令编辑尚未接入，任务执行和 AI 建议仍为模拟。</p>')`]]}
 let arrow=(n,t)=>`<button class="bare" title="${t}" aria-label="${t}" onclick="jumpBy(${n})" ${trail[pos+n]===undefined?'disabled':''}>${I(n<0?'left':'right')}</button>`
 return `<div class="global">${btn('','toggleLeft()','rail','bare','切换左侧导航')}${arrow(-1,'后退')}${arrow(1,'前进')}<div class="menus">${menuHidden?btn('','toggleMenus()','more','bare','显示菜单'):Object.entries(options).map(([title,items])=>`<details><summary>${title}</summary><div>${items.map(([t,f])=>f?btn(t,'closeMenus();'+f,'','nav'):'<button class="nav" disabled>'+t+'</button>').join('')}</div></details>`).join('')}</div>${controls()}</div>`}
 function closeMenus(){document.querySelectorAll('.menus details[open]').forEach(t=>t.open=false)}
@@ -1542,7 +1542,7 @@ else if(isMacro()&&r.object&&S()[selection]){
 if(mode==='A')return inspectPanel()
 body=`<div class="propName flex">${I(si[S()[selection][0]])}<b>${steps[S()[selection][0]]}</b><small>第 ${selection+1} 步</small></div><p>${esc(S()[selection][1])}</p>${btn('编辑指令','focusLine(selection)','edit','nav')}${btn('查看宏属性','clearSelection()','bolt','nav')}`
 }
-else if(d.k===3)body=propTitle('宏属性',d.n)+propLine('指令数量',d.s.length)+propLine('生效窗口',db[d.p].cond||'不限')+propLine('触发方式',d.key)+propLine('重复触发',d.repeat)+btn('编辑触发方式','cur().v=1;render()','key','nav')+btn('运行设置','cur().v=2;render()','settings','nav')
+else if(d.k===3)body=propTitle('宏属性',d.n)+propLine('指令数量',d.s.length)+propLine('生效窗口',db[d.p]?.cond||'不限')+propLine('触发方式',d.key)+propLine('重复触发',d.repeat)+btn('编辑触发方式','cur().v=1;render()','key','nav')+btn('运行设置','cur().v=2;render()','settings','nav')
 else if(d.k<0)return info()
 else if(d.k<3)body=featureProps(d)
 else body=propTitle(d.k===4?'内置工具':'工作台',d.n)+(d.k===4?propLine('可用工具',kids(id).length):propLine('外观',document.body.classList.contains('dark')?'深色':'浅色'))
@@ -1594,7 +1594,7 @@ document.addEventListener('pointerup',()=>downPoint=null)
 document.addEventListener('pointercancel',()=>downPoint=null)
 function minimizeDemo(){tideControls();if(rcOn())rcPause();document.body.classList.add('minimized');$('#ret').focus()}
 function restoreDemo(){tide.cover=false;tide.settings=false;tidePrefs();tideControls();island();document.body.classList.remove('minimized');$('.bar button')?.focus()}
-function closeDemo(){if(gsVal.close==='收起到托盘')return minimizeDemo();confirmChange('关闭原型窗口','<p>可以收起窗口，让模拟任务继续运行。结束预览会停止全部模拟任务，保留本次编辑内容。</p>'+btn('收起窗口',"$('#dlg').close();minimizeDemo()",'minimize','nav')+btn('结束预览',"$('#dlg').close();stopAll();minimizeDemo()",'stop','nav'))}
+function closeDemo(){if(gsVal.close==='收起到托盘')return minimizeDemo();confirmChange('关闭工作台','<p>收起窗口后任务继续运行。退出工作台会停止全部任务。</p>'+btn('收起窗口',"$('#dlg').close();minimizeDemo()",'minimize','nav')+btn('退出工作台',"$('#dlg').close();stopAll();minimizeDemo()",'stop','nav'))}
 function render(){document.querySelector('#ppFloat')?.remove();if(wsReady)wsHide();bmHide();nearClose();dockReset();document.body.dataset.area=cmHere()?'folder':cur().k===3?'macro':id===14?'settings':utHere()?'tools':id===ncId?'new':id===px.id?'transfer':'feature';if(!rcHere()){if(rcOn()){um().rc.offset=rcMs();um().rc.phase='已暂停'}rcHalt()}syncState();
 let d=cur(),main=$('main'),tree=$('.tree'),sc=tree?.scrollTop||0;if(main)memo[main.dataset.id]=main.scrollTop
 $('#app').className=variant+(hiddenLeft?' noLeft':'')+(compactWindow?' windowed':'')
@@ -1647,7 +1647,7 @@ function workspace(){
 let rxBad=rxScan(id).filter(x=>x.errors.length).length
 let a=S(),r=activeRuns[id],q=queries[id]||'',count=a.filter(x=>!x[2].off).length
 return `<div class="macroCanvas ${r&&workFlow()?"dbSession":""} mode${mode}">
-${r&&workFlow()?`<div class="mtools flex"><b>调试</b><span class="grow"></span>${btn("重新开始","stop(id);begin(id,true)","undo","bare")}${btn("单步","single()","next","bare","单步 F10")}${btn(r.pause?"继续":"暂停","debugToggle()",r.pause?"play":"pause","pri","继续或暂停 F5")}</div>`:stTools()}
+${r&&workFlow()?`<div class="mtools flex"><b>调试</b><span class="grow"></span>${btn("重新开始","stop(id);begin(id,true)","undo","bare")}${r.agent?.wait?(railState().hidden||railState().tab!=='属性'||um().dbSeek!==-1?agentChoices(id):''):btn("单步","single()","next","bare","单步 F10")+btn(r.pause?"继续":"暂停","debugToggle()",r.pause?"play":"pause","pri","继续或暂停 F5")}</div>`:stTools()}
 ${q?`<div class="flex query">搜索 “${esc(q)}”　${a.filter(x=>matches(x,q)).length} 项${btn('下一处','nextHit()','down')}${btn('',"queries[currentId()]='';render()",'x','bare','关闭查找')}</div>`:''}
 ${dbLive()?dbBar():''}<div class="flow ${bmOn()?'bmFlow':''}" aria-label="宏指令" onclick="if(event.target===this)clearSelection()">${(workFlow()?renderBranch():a.map((row,j)=>stepRow(row,j)).join(''))||uBlank()}
 ${btn('在末尾添加',workFlow()?'flowPicker({p:0,arm:0})':'pickStep(S().length,true)','plus','bare append')}</div>
@@ -1807,7 +1807,10 @@ let err=checkParam(j,a);if(err)return invalid(input,err);patchParam(j,a,true);if
 function chip(j,k,v,m){if(k>4)return `<span class="val clip">${esc(v)}</span>`
 let t=k===1?'框选新模板':k===4?'录入按键':'快速编辑 · Enter 应用'
 return `<button class="editChip clip ${v.startsWith('$')?'var':''}" onclick="fast(${j},event)" title="${t}">${k===1?'<span class="microImg">'+previewImage({asset:m.asset,v},true)+'</span>':''}<span class="clip">${esc(v)}</span></button>`}
-function properties(j){if([24,25].includes(S()[j][0]))return fvForm(j);if(ppHas(S()[j][0]))return ppForm(j);if(workFlow()&&[14,3].includes(S()[j][0]))return vxForm(j);if(workFlow()&&flowKinds.includes(S()[j][0]))return flowFields(j);if(S()[j][0]<5)return customProps(j);let [k,v,m]=S()[j],opts=''
+function properties(j){if(S()[j][2].decision!=null&&typeof agentProps==='function')return agentProps(j);if(S()[j][0]===storedKind){
+ let [,v,m]=S()[j]
+ return `<h3>${esc(m.label)}</h3><p>${esc(m.type)}</p><p>${esc(v)}</p><small>参数只读，保存时保留原指令。</small>`
+}if([24,25].includes(S()[j][0]))return fvForm(j);if(ppHas(S()[j][0]))return ppForm(j);if(workFlow()&&[14,3].includes(S()[j][0]))return vxForm(j);if(workFlow()&&flowKinds.includes(S()[j][0]))return flowFields(j);if(S()[j][0]<5)return customProps(j);let [k,v,m]=S()[j],opts=''
 let mainField=field(catalog[k][2],k===3?parseInt(v):v,'param')
 if(k===1)opts=select('查找区域',['当前窗口','整个屏幕','窗口中心'],m.area,'area')+`<label>匹配相似度 <output id="pct">${m.match||90}%</output><input type="range" min="50" max="100" value="${m.match||90}" id="match" oninput="$('#pct').value=this.value+'%'"></label>`+field('结果保存到',m.out||'位置','out')
 if(k===2)opts=select('鼠标按键',['左键','右键','中键'],m.button,'mouseButton')+select('操作',['单击','双击'],m.count,'clickCount')+`<div class="flex tools">${S().slice(0,j).filter(x=>x[0]===1&&x[2].out).map(x=>btn('$'+esc(x[2].out),`$('#param').value=this.textContent;dirty()`,'variable','link')).join('')}</div>`
@@ -1829,7 +1832,7 @@ if(k===2){m.button=$('#mouseButton').value;m.count=$('#clickCount').value}
 delete edited[m.uid];m.note=$('#note').value;S()[j][1]=v;autoPaint()}
 $('#dlg').addEventListener('close',()=>{if(!$('#dlg').open)$('#dlg').innerHTML=''})
 function editModal(j){setContext(true);railState().object=true;syncRails();restoreDraft()}
-function inspectPanel(){return `<div class="panel info inspector">${railTop()}<div class="scrollRail">${btn("宏属性","clearSelection()","left","bare crumb")}${properties(selection)}${ppHas(S()[selection][0])||S()[selection][0]===24?"":zPanel(selection)+rxInline(selection)}<div hidden style="display:none" class="propActions">${btn(meta(selection).bp?'移除断点':'添加断点','breakAt(selection)','dot','nav')}${btn(meta(selection).off?'启用指令':'禁用指令','disableLines()','power','nav')}${btn('复制指令','duplicate()','copy','nav')}</div></div></div>`}
+function inspectPanel(){return `<div class="panel info inspector">${railTop()}<div class="scrollRail">${btn("宏属性","clearSelection()","left","bare crumb")}${properties(selection)}${ppHas(S()[selection][0])||S()[selection][0]===storedKind||S()[selection][0]===24?"":zPanel(selection)+rxInline(selection)}<div hidden style="display:none" class="propActions">${btn(meta(selection).bp?'移除断点':'添加断点','breakAt(selection)','dot','nav')}${btn(meta(selection).off?'启用指令':'禁用指令','disableLines()','power','nav')}${btn('复制指令','duplicate()','copy','nav')}</div></div></div>`}
 // 指令库交互验证，仅使用本地示例数据。
 Object.assign(paths,{star:'M12 3L15 9L22 10L17 15L18 22L12 19L6 22L7 15L2 10L9 9Z',clipboard:'M8 5H5V21H19V5H16M8 3H16V7H8ZM8 12H16M8 16H14',volume:'M3 9H7L12 5V19L7 15H3ZM16 8Q20 12 16 16M19 5Q26 12 19 19',arrowIn:'M20 5V15H5M10 10L5 15L10 20'})
 const categories=['键鼠','识别','流程','窗口','系统']
@@ -1934,16 +1937,23 @@ function plan(i){let a=structuredClone(db[i].s);stamp(a);let result=[]
 for(let j=0;j<a.length;){let g=a[j][2].g,start=j++;if(g)while(a[j]?.[2].g===g)j++;let part=a.slice(start,j).filter(x=>!x[2].off);for(let n=0;n<(g?groups[g].times:1);n++)result.push(...part)}
 return result}
 function begin(i,pause,zArgs={}){if(svErrors(i).length){if(i===id)svFocus(svErrors(i)[0].uid);toast('有参数尚未通过校验，已暂停启动');return false}if(db[i]?.tree&&!activeRuns[i]&&!db[i].trashed){let bad=rxScan(i).find(x=>x.errors.some(e=>e.stop));if(bad){if(i===id&&!tgSender)rxOpen(bad.key,4);toast('请先修复引用 · '+bad.label);return false}}if(i===id)bmClear();if(db[i].trashed||activeRuns[i])return false;di.pick=+i;di.flash=null;if(db[i].tree)db[i].s.forEach(row=>delete flowFold[row[2]?.uid]);if(i===id&&cur().k===3)setContext(true);stamp(db[i].s);let s=db[i].tree?tgPlan(i,zArgs):plan(i);if(!s.length){toast('没有已启用的指令');return false}
-if(db[i].tree)gReadLog(+i,zArgs);activeRuns[i]={hBase:hCapture(+i),s,owner:+i,tick:0,pause:pause||s[0][2].bp,at:0};if(db[i].tree){um(i).dbSeek=-1;dbStamp(s);Object.assign(activeRuns[i],{lines:db[i].s.map(x=>x[2].uid),scene:um(i).example,kind:pause?'调试':'试运行'});Object.assign(activeRuns[i],{cfg:{...um(i).tgCfg,window:tgWin(i),loss:tgLoss(i)},sourceId:tgSender?.id});if(tgSender)activeRuns[i].kind=tgLabel(tgSender);else db[i].v=0}openRun=false;if($('#rn'))rnDraw();else if(!$('#tfList'))render();return true}
+if(db[i].tree)gReadLog(+i,zArgs);activeRuns[i]={hBase:hCapture(+i),s,owner:+i,tick:0,pause:pause||s[0][2].bp,at:0};if(db[i].tree){um(i).dbSeek=-1;dbStamp(s);Object.assign(activeRuns[i],{lines:db[i].s.map(x=>x[2].uid),scene:um(i).example,kind:pause?'调试':'试运行'});Object.assign(activeRuns[i],{cfg:{...um(i).tgCfg,window:tgWin(i),loss:tgLoss(i)},sourceId:tgSender?.id});if(tgSender)activeRuns[i].kind=tgLabel(tgSender);else db[i].v=0}if(db[i].demoRole&&typeof agentVisit==='function'){
+ let r=activeRuns[i];r.agent={...agentConfig(i),done:{},dest:['sub','archive'].includes(db[i].demoRole)?{1:'合同'}:{}}
+ agentVisit(r)
+}
+openRun=false;if($('#rn'))rnDraw();else if(!$('#tfList'))render();return true}
 function run(i){if(activeRuns[i])return stop(i);begin(i,false)}
-function debugToggle(){if(activeRuns[id]?.groupPause)return diPause(id);um().dbSeek=-1;setContext(true);let r=activeRuns[id];if(!r)return begin(id,true);r.pause=!r.pause;render()}
+function debugToggle(){if(activeRuns[id]?.agent?.wait)return toast('请先处理同名文件');if(activeRuns[id]?.groupPause)return diPause(id);um().dbSeek=-1;setContext(true);let r=activeRuns[id];if(!r)return begin(id,true);if(r.agent)r.agent.manual=false;r.pause=!r.pause;render()}
 function single(){if(activeRuns[id]?.groupPause)return toast('请先解除统一暂停');if(activeRuns[id]?.blur)return toast('请先恢复目标窗口');um().dbSeek=-1;setContext(true);let r=activeRuns[id];if(!r)return begin(id,true);r.pause=true;advance(id)}
-function advance(i){let r=activeRuns[i];zDispatch(r);if(++r.at>=r.s.length)return stop(i,'已完成');if(r.s[r.at][2].bp||rnHit(r)){r.pause=true;r.hitAt=r.at;if(r.rnBreak===r.at)r.rnBreak=null};if($('#rn')){if(!rnHist&&+i===rnId)rnDraw();else rnUpdate(+i);island();return}if(+i===id&&isMacro()&&!$('#tfList'))render()
+function advance(i){let r=activeRuns[i]
+if(r.agent?.wait){r.pause=true;toast('请先处理同名文件');render();island();return}
+if(r.agent?.manual&&!r.pause)r.agent.manual=false
+zDispatch(r);if(++r.at>=r.s.length)return stop(i,'已完成');if(r.agent)agentVisit(r);if(r.s[r.at][2].bp||rnHit(r)){r.pause=true;r.hitAt=r.at;if(r.rnBreak===r.at)r.rnBreak=null};if($('#rn')){if(!rnHist&&+i===rnId)rnDraw();else rnUpdate(+i);island();return}if(+i===id&&isMacro()&&!$('#tfList'))render()
 if(+i===id&&isMacro()){let j=S().findIndex(x=>x[2].uid===r.s[r.at][2].uid);if(j>=0&&folds[gid(j)]){folds[gid(j)]=false;render()}paint(true)}island()}
 function paint(scroll=false){if($('#debugProps')&&activeRuns[id])$('#debugProps').innerHTML=debugProps(activeRuns[id]);let t=$('#trace');if(!t)return;let r=activeRuns[id];document.querySelectorAll('.executing').forEach(x=>x.classList.remove('executing'))
 if(!r&&cur().k===3&&traces[id]){t.innerHTML=lastTrace[id]+'　'+btn('查看本次记录','dbInspectLast()','clock','bare');return}if(!r){t.innerHTML=I('save')+' '+(lastTrace[id]||'就绪 · 模拟执行')+'　<small>点击行号设置断点</small>';return}
 if(cur().k===3&&um().dbSeek===-2)flowPaint({s:um().dbChosen.rows,at:um().dbEvent});else if(cur().k===3&&um().dbSeek>=0)flowPaint({...r,at:um().dbSeek});else flowPaint(r);if(r.groupPause)r={...r,pause:true};let x=r.s[r.at],row=$('[data-u="'+(cur().k===3&&um().dbSeek===-2?um().dbChosen.rows[um().dbEvent][2].uid:cur().k===3&&um().dbSeek>=0?r.s[um().dbSeek][2].uid:x[2].uid)+'"]');if(row){row.classList.add('executing');if(scroll)row.scrollIntoView({block:'nearest'})}
-t.innerHTML=I(r.pause?'pause':'play')+' '+(r.pause?'已暂停':'模拟运行中')+'　'+(r.at+1)+' / '+r.s.length+'　'+steps[x[0]];let toggle=$('.mtools button[onclick="debugToggle()"]');if(toggle)toggle.innerHTML=I(r.pause?'play':'pause')+(r.pause?'继续':'暂停')}
+t.innerHTML=I(r.pause?'pause':'play')+' '+(r.pause?diState(r):'模拟运行中')+'　'+(r.at+1)+' / '+r.s.length+'　'+steps[x[0]];let toggle=$('.mtools button[onclick="debugToggle()"]');if(toggle)toggle.innerHTML=I(r.pause?'play':'pause')+(r.pause?'继续':'暂停')}
 setInterval(()=>{for(let i of Object.keys(activeRuns)){let r=activeRuns[i];if(!r.pause&&!r.blur&&!r.groupPause){r.tick++;if(r.tick>=(db[i].tree?(r.sourceId?4:12)/dbSpeed+(r.s[r.at][2].trace.gap||0)/100:12)){r.tick=0;advance(i);if(+i===id)tgTick()}}}},100)
 document.addEventListener('keydown',e=>{if(!isMacro()||$('#dlg').open||e.target.matches('input,select,textarea,.resizeEdge')||e.isComposing)return;if(cur().k===3&&dbLive()){let action={F5:debugToggle,F9:()=>dbTogglePoint(dbLive().lines.indexOf(dbLive().s[dbLive().at][2].uid)),F10:single}[e.key];if(action){e.preventDefault();e.stopImmediatePropagation();action()}return}
 let cmd=e.ctrlKey?{d:duplicate,y:()=>back(true),f:findStep}[e.key.toLowerCase()]:{F9:()=>breakAt(selection),F10:single,Insert:()=>pickStep(),Delete:removeLines,ArrowUp:()=>e.altKey?moveBy(-1):focusLine(selection-1,e.shiftKey,false),ArrowDown:()=>e.altKey?moveBy(1):focusLine(selection+1,e.shiftKey,false)}[e.key];if(cmd){e.preventDefault();e.stopImmediatePropagation();cmd()}},true)
@@ -1985,6 +1995,14 @@ let example=0,insertTarget=null
 Object.assign(paths,{fork:'M6 4V17Q6 20 9 20H16M13 17L16 20L13 23M6 8H18M15 5L18 8L15 11',skip:'M4 6L13 12L4 18ZM17 6V18',exit:'M10 4H4V20H10M9 12H21M17 8L21 12L17 16',ret:'M4 12H17Q20 12 20 9V5M9 7L4 12L9 17',call:'M4 4H13V13H4ZM11 17H20V9M15 4H20V7'})
 ;[['条件判断','fork','按比较结果选择分支','拾取位置 有值'],['次数循环','loop','重复执行一组指令','3 次'],['跳过本轮','skip','进入下一轮循环','继续下一轮'],['跳出循环','exit','从最近的循环后继续','结束当前循环'],['结束宏','ret','结束当前宏并返回结果','$拾取次数']].forEach(([title,icon,desc,v])=>{steps.push(title);si.push(icon);params.push(v);catalog.push([2,desc,'配置','流程 分支 if else loop return'])})
 si[16]='call';si[17]='bolt'
+// 未接入参数编辑的库指令复用普通行，不加入可新建的指令目录。
+const storedKind=-1
+steps[storedKind]='库指令';si[storedKind]='grid'
+function storedRow(step){
+ let plugin=step.kind==='extension'
+ let label=plugin?step.instructionName||step.instruction||'插件指令':({press:'按下按键',click:'点击鼠标',text:'输入文字',wait:'等待',loop:'循环',if:'条件判断',group:'分组'})[step.kind]||step.kind
+ return treeStep(storedKind,String(step.value??''),0,0,{label:String(label),type:String(plugin?step.instruction||step.kind:step.kind)})
+}
 const workFlow=()=>!!cur().tree,block=k=>k===24||k===25
 const treeStep=(k,v,p=0,arm=0,extra={})=>[k,v,{uid:++seq,p,arm,...extra}]
 let initStep=treeStep(14,'拾取次数 = 0',0,0,{key:'拾取次数',op:'设为',value:'0'})
@@ -2003,12 +2021,12 @@ function foldAll(){bmClear();let ls=S().filter(x=>block(x[0])),closed=ls.some(x=
 function renderBranch(p=0,arm=0,depth=0){let a=branches(S(),p,arm)
 return a.map((row,idx)=>{let j=S().indexOf(row),[k,v,m]=row,u=m.uid,fold=flowFold[u],cls=k===24?'cond':k===25?'repeat':k===14?'assign':k===16||k===17?'invoke':k>25?'control':''
 let nested=block(k),size=nested?family(row).length-1:0
-let summary=k===24?`<span class="symbol">$${esc(m.key)}</span><span class="operator">${esc(m.op)}</span>${['有值','无值'].includes(m.op)?'':esc(m.value)}`:k===25?`${inlineBtn(j,m.times+" 次","repetition")}`:k===14?`<span class="symbol">$${esc(m.key)}</span><span class="operator">${m.op==='增加'?'+=':'='}</span>${esc(m.value)}`:k===16||k===17?`<span class="symbol">${rxLive(m.target)?name(m.target):'目标不可用'}</span><small>${k===16?(m.zOut?'→ $'+esc(m.zOut):'等待返回'):'独立运行'}</small>`:k===3||k===4?inlineBtn(j,v):chip(j,k,v,m)
+let summary=k===storedKind?'<span class="val clip">'+esc(v)+'</span>':k===24?`<span class="symbol">$${esc(m.key)}</span><span class="operator">${esc(m.op)}</span>${['有值','无值'].includes(m.op)?'':esc(m.value)}`:k===25?`${inlineBtn(j,m.times+" 次","repetition")}`:k===14?`<span class="symbol">$${esc(m.key)}</span><span class="operator">${m.op==='增加'?'+=':'='}</span>${esc(m.value)}`:k===16||k===17?`<span class="symbol">${rxLive(m.target)?name(m.target):'目标不可用'}</span><small>${k===16?(m.zOut?'→ $'+esc(m.zOut):'等待返回'):'独立运行'}</small>`:k===3||k===4?inlineBtn(j,v):chip(j,k,v,m)
 if([0,1,2,3,4,5,6,8,9,10,12,13,14,18,25].includes(k))summary=ppInline(j,summary);if(k===24)summary=fvMark(fvText(m).replaceAll('&&','且').replaceAll('||','或'));if(k===25&&fvMode(m)!=='指定次数')summary=fvMode(m)==='无限循环'?'无限':(fvMode(m)==='直到条件满足'?'直到 ':'当 ')+fvMark(fvText(m));if(!v&&[0,1,5,18,21].includes(k))summary='<small class="llNeed">待填写 · '+catalog[k][2]+'</small>';let h=`<div onmouseenter="fvScope(${j})" onmouseleave="fvScope(selection)" class="cmd treeLine edRow edK${k} ${cls} ${bmOn()?bmClass(row):railState().object&&selection===j?'chosenLine':''} ${m.off?'disabledStep':''} ${matches(row,queries[id])?'match':''}" id="line${j}" data-u="${u}" style="--indent:${depth*24}px" draggable="true" ondragstart="dragLine=${j};event.dataTransfer.setData('text/plain','flow')" ondragend="endCmd()" ondragover="dragTree(event)" ondragleave="this.classList.remove('drop','dropAfter')" ondrop="dropTree(event,${j})" oncontextmenu="event.preventDefault();flowMenu(${j})">
 ${bmOn()?bmCheck(j):btn(m.bp?'●':lineNo(j),'breakAt('+j+')','','bare bp '+(m.bp?'hasBreak':''),'切换断点')}
 <div class="guides">${ancestors(row).map((x,n)=>`<i class="${x[0]===25?'loopGuide':'ifGuide'}" style="left:${n*24+11}px"></i>`).join('')}</div>
 ${nested?btn('','foldBlock('+j+')',fold?'right':'down','bare foldBtn','折叠或展开'):'<span class="foldBtn"></span>'}
-<div class="cmdBody" tabindex="0" onclick="llPick(${j})" ondblclick="focusLine(${j})" onkeydown="if(event.key==='Enter'&&event.target===this)treeSelect(${j})"><span class="cmdIcon c${k}">${I(si[k])}</span><b class="edName">${k===24?(m.fvElse?"否则如果":"如果"):k===25?"循环":steps[k]}</b><span class="edArgs">${summary}${zBadge(k,m)}${k===1?'<small class="out">→ '+esc(m.out)+'</small>':''}${fold&&nested?'<small>已折叠 '+size+' 条</small>':''}${m.off?'<small>已禁用</small>':''}</span>${m.note?'<button class="bare edRemark clip" title="'+esc(m.note)+'" onclick="event.stopPropagation();edText('+j+',&quot;note&quot;)">// '+esc(m.note)+'</button>':''}</div>
+<div class="cmdBody" tabindex="0" onclick="llPick(${j})" ondblclick="focusLine(${j})" onkeydown="if(event.key==='Enter'&&event.target===this)treeSelect(${j})"><span class="cmdIcon c${k}${m.decision==null?'':m.decision===1||m.decision===3?' agentIcon dynamic':' agentIcon'}">${I(si[m.decision==null?k:-2-m.decision])}</span><b class="edName">${k===storedKind?esc(m.label):k===24?(m.fvElse?"否则如果":"如果"):k===25?"循环":steps[k]}</b><span class="edArgs">${summary}${zBadge(k,m)}${k===1?'<small class="out">→ '+esc(m.out)+'</small>':''}${fold&&nested?'<small>已折叠 '+size+' 条</small>':''}${m.off?'<small>已禁用</small>':''}</span>${m.note?'<button class="bare edRemark clip" title="'+esc(m.note)+'" onclick="event.stopPropagation();edText('+j+',&quot;note&quot;)">// '+esc(m.note)+'</button>':''}</div>
 <div class="lineBtns">${btn('','addSibling('+j+')','plus','bare','在此指令或整组之后插入')}${btn('','flowMenu('+j+')','more','bare','操作')}</div></div>`
 if(nested&&!fold){
 for(let b of (k===24&&(m.hasElse||branches(S(),u,1).length)?[0,1]:[0])){
@@ -2299,28 +2317,28 @@ return `<div class="dbSide"><div class="flex spread"><small>${um().dbView?'步�
 <h2>${steps[t.childKind??k]}</h2>${zTrace(t)}${propLine('位置','第 '+(r.lines.indexOf(m.uid)+1)+' 步 · '+(t.path||'主流程'))}${propLine('指令参数',t.childValue??v)}${propLine('执行结果',t.result)}
 ${t.error?`<div class="dbError">${esc(t.error)}${t.error.includes('焦点')?'<br>请确认游戏客户端在前台，再从头调试。':''}</div>`:''}
 <div class="flex dbAction">${btn('定位指令',`dbJump(${m.uid})`,'find','pri')}${um().dbSeek===-2?btn('返回记录','dbInspect(um().dbChosen.num)','left'):um().dbView?btn('上一步','dbPick(um().dbEvent-1)','left')+btn('下一步','dbPick(um().dbEvent+1)','right'):btn('查看轨迹',`dbInspect(${r.num})`,'clock')}</div>
-${dbVars(r.rows,i)}<div class="dbSub">运行信息</div>${propLine('启动方式',r.kind+' · '+r.time)}${propLine('模拟场景',cases[r.scene])}${propLine('模拟耗时',dbTime(r.cost))}
+${dbVars(r.rows,i)}<div class="dbSub">运行信息</div>${propLine('启动方式',r.kind+' · '+r.time)}${propLine('模拟场景',cur().demoRole?'下载文件整理':cases[r.scene])}${propLine('模拟耗时',dbTime(r.cost))}
 ${!dbLive()?btn('从头调试当前宏','dbRetry(true)','play','nav'):''}</div>`}
 function dbPast(i){let r=dbLive();r.pause=true;um().dbSeek=i===r.at?-1:i;setContext(true);render();paint(true)}
 function dbNextPoint(){if(activeRuns[id]?.groupPause)return toast('请先解除统一暂停');if(dbLive()?.blur)return toast('请先恢复目标窗口');
 let r=dbLive(),n=r.s.findIndex((x,i)=>i>r.at&&x[2].bp)
 if(n<0)return toast('后续没有断点，可继续运行到结束')
-um().dbSeek=-1;r.pause=true;while(r.at<n)advance(id);render();paint(true)}
+um().dbSeek=-1;r.pause=true;while(r.at<n&&!r.agent?.wait)advance(id);render();paint(true)}
 function dbTogglePoint(j){breakAt(j);paint(true)}
 function dbBar(){
 let r=dbLive(),m=r.s[r.at][2],n=S().filter(x=>x[2].bp).length
-return `<div class="flex flowCase dbActive"><b class="${r.pause?'amber':'green'}">${um().dbSeek===-2?'记录 #'+um().dbChosen.num:um().dbSeek>=0?'回看中':!r.pause?'运行中':m.bp?'断点暂停':'单步暂停'}</b><span>${r.at+1} / ${r.s.length}</span><span class="grow"></span>
+return `<div class="flex flowCase dbActive"><b class="${r.pause?'amber':'green'}">${um().dbSeek===-2?'记录 #'+um().dbChosen.num:um().dbSeek>=0?'回看中':!r.pause?'运行中':r.agent?.wait?'等待确认':r.agent?.manual?'人工接管':m.bp?'断点暂停':'单步暂停'}</b><span>${r.at+1} / ${r.s.length}</span><span class="grow"></span>
 ${um().dbSeek!==-1?btn('回到当前','dbPast(dbLive().at)','undo'):''}
 <select aria-label="调试速度" onchange="dbSpeed=+this.value">${[0.5,1,2,4].map(v=>`<option value="${v}" ${v===dbSpeed?'selected':''}>${v}×</option>`).join('')}</select>
 ${btn('断点 '+n,'um().dbPoints=!um().dbPoints;render()','dot',um().dbPoints?'selected':'bare')}${btn('下一断点','dbNextPoint()','next') }</div>`}
 function dbDebug(r){if(um().dbSeek===-2)return dbSummary();
 let i=um().dbSeek>=0?um().dbSeek:r.at,[k,v,m]=r.s[i],t=m.trace,j=r.lines.indexOf(m.uid)
-return `<div class="dbSide"><div class="flex spread"><span class="dbBadge">${um().dbSeek>=0?'历史快照':r.pause?m.bp?'断点暂停':'已暂停':'模拟运行中'}</span><small>第 ${j+1} 步　·　${dbTime(t.start+t.cost)}</small></div>
+return `<div class="dbSide"><div class="flex spread"><span class="dbBadge">${um().dbSeek>=0?'历史快照':r.agent?.wait?'等待确认':r.agent?.manual?'人工接管':r.pause?m.bp?'断点暂停':'已暂停':'模拟运行中'}</span><small>第 ${j+1} 步　·　${dbTime(t.start+t.cost)}</small></div>
 <h2>${I(si[t.childKind??k])}　${steps[t.childKind??k]}</h2>${zTrace(t)}
 ${propLine('执行路径',t.path||'主流程')}${propLine('步骤结果',t.result)}
 ${t.calc?propLine('计算过程',t.calc+' = '+t.num):''}
 ${um().dbPoints?`<div class="dbSub flex spread">断点管理${btn('全部移除','dbClear()','trash')}</div>${S().map(([kind,,x],z)=>x.bp?btn(lineNo(z)+'　'+steps[kind]+'　移除',`dbTogglePoint(${z})`,'dot','nav'):'').join('')||'<small>点击左侧行号添加断点</small>'}`:''}
-${dbVars(r.s,i)}
+${r.agent?agentSide(r):''}${dbVars(r.s,i)}
 <div class="dbSub flex spread"><b>执行轨迹</b>${btn(um().dbTrace?'最近 5 步':'查看全部','um().dbTrace=!um().dbTrace;render()','','bare')}</div>
 ${r.s.slice(0,r.at+1).map(([n,,a],z)=>`<button class="bare dbPath ${i===z?'evActive':''}" onclick="dbPast(${z})"><small>${String(z+1).padStart(2,'0')}</small><span>${steps[n]}</span><small class="clip">${esc(a.trace.result)}</small></button>`).reverse().slice(0,um().dbTrace?400:5).join('')}
 </div>`}
@@ -2446,6 +2464,7 @@ window.addEventListener('blur',()=>trKeys.clear())
 for(let event of ['pointerup','pointercancel','blur'])window.addEventListener(event,tgRelease)
 
 function tgPlan(i,zArgs={}){
+if(db[i].demoRole&&typeof agentPlan==='function')return agentPlan(i)
 let flag={used:false};
 let rows=[],ms=0
 for(let n=1;n<=um(i).tgCfg.count;n++){
@@ -2953,7 +2972,7 @@ const di={pick:1,tab:'任务',pos:null,drag:null,block:false,history:[],flash:nu
 const diIds=()=>Object.keys(activeRuns).map(Number),diRec=()=>rcHere()&&(rcOn()||um().rc.phase==='已暂停')
 const diPaused=r=>r.pause||r.blur||r.groupPause
 function diFmt(ms){let s=Math.floor(ms/1000);return String(Math.floor(s/60)).padStart(2,'0')+':'+String(s%60).padStart(2,'0')}
-function diState(r){return r.blur?'失焦暂停':r.pause?r.s[r.at]?.[2].bp?'断点暂停':'已暂停':r.groupPause?'统一暂停':'运行中'}
+function diState(r){return r.agent?.wait?'等待确认':r.agent?.manual?'人工接管':r.blur?'失焦暂停':r.pause?r.s[r.at]?.[2].bp?'断点暂停':'已暂停':r.groupPause?'统一暂停':'运行中'}
 function diInit(){
 dbSeed();db[1].v=0;tabs.splice(0,tabs.length,0,1,2,3);preview=-1;di.seed=true
 meta(5).bp=true;let a=simulate(1);dbStamp(a)
@@ -2968,10 +2987,10 @@ function diStart(i){
 if(activeRuns[i])return diFocus(i)
 if(!enabled(i))return toast('该自动化或文件夹已停用')
 if(begin(i,false)){di.pick=i;di.tab='任务';openRun=true;island()}}
-function diPause(i){
+function diPause(i){if(activeRuns[i]?.agent?.wait)return toast('请先处理同名文件');
 let r=activeRuns[i];if(!r)return
 if(r.blur){toast('请先恢复目标窗口');return}
-if(r.groupPause)r.groupPause=false;else r.pause=!r.pause
+if(r.groupPause)r.groupPause=false;else {if(r.agent)r.agent.manual=false;r.pause=!r.pause}
 um().dbSeek=-1;render()}
 function diBatch(){
 let a=Object.values(activeRuns),resume=a.some(r=>r.groupPause)
@@ -3141,7 +3160,7 @@ function tideOut(){
 clearTimeout(tide.enter);clearTimeout(tide.away);tide.freeze=false
 if(tide.drag)return
 tide.away=setTimeout(()=>{tide.hover=false;if(!di.pinned&&tide.open==='悬停')openRun=false;island()},230)}
-function diOpen(v=!openRun){if(tide.skip)return;clearTimeout(tide.enter);clearTimeout(tide.away)
+function diOpen(v=!openRun){if(di.session&&!v)return skyExit();if(tide.skip)return;clearTimeout(tide.enter);clearTimeout(tide.away)
 if(!v){di.pinned=false;tide.freeze=false;tide.hover=false}
 openRun=v;di.tab='任务';island()}
 
@@ -3156,8 +3175,8 @@ return `<button class="tdMini ${v?'tdV':''}" onpointerdown="diGrab(event)" oncli
 function tdRow(i){
 let r=activeRuns[i],j=r.at,x=r.s[j],focus=di.pick===i
 return `<div class="tdTask ${focus?'tdActive':''}"><div class="flex"><button class="tdPick" onclick="diFocus(${i})">${tdRing(i)}<span><span class="flex"><b class="clip">${name(i)}</b>${diPaused(r)?'<em>'+diState(r)+'</em>':''}</span><small>${steps[x[0]]}　${j+1} / ${r.s.length}</small></span></button>
-<small class="diClock" data-ms="${i}">${diFmt(r.elapsed||0)}</small>${diToggle(i)}${diBtn('停止 '+db[i].n,`diStop(${i})`,'stop','diStop')}</div>
-${focus?`<div class="tdDetail flex"><small class="grow clip">${esc(x[2].trace?.path||r.kind||'手动')} · ${esc(x[2].trace?.result||x[1])}</small>${r.pause&&!r.blur&&!r.groupPause?btn('单步',`advance(${i})`,'next'):''}${btn('定位',`diJump(${i})`,'right')}</div>`:''}</div>`}
+<small class="diClock" data-ms="${i}">${diFmt(r.elapsed||0)}</small>${r.agent?.wait?'':diToggle(i)}${diBtn('停止 '+db[i].n,`diStop(${i})`,'stop','diStop')}</div>
+${focus?`<div class="tdDetail flex"><small class="grow clip">${r.agent?'':esc(x[2].trace?.path||r.kind||'手动')+' · '}${esc(x[2].trace?.result||x[1])}</small>${r.pause&&!r.agent?.wait&&!r.blur&&!r.groupPause?btn('单步',`advance(${i})`,'next'):''}${btn('定位',`diJump(${i})`,'right')}</div>`:''}</div>`}
 function tdRecord(){
 if(!rcHere()){restoreDemo();go(uOwner(),true);rcEnter()}
 di.pinned=false;diOpen(false)}
@@ -3167,10 +3186,11 @@ if(di.tab==='启动')return '<div class="tdLaunch">'+ids().filter(i=>db[i].k===3
 if(di.tab==='录制')return `<div class="tdRec"><span class="tdDot"></span><b>${um().rc.phase}</b><strong class="rcTime">${rcFmt(rcMs())}</strong><small>${um().rc.items.length} 个操作 · ${name(uOwner())}</small><div class="flex">${diRec()?btn(rcOn()?'暂停':'继续',rcOn()?'rcPause()':'rcStart()',rcOn()?'pause':'play')+btn('结束录制','rcStop();diOpen(false)','stop','diPanic'):btn(um().rc.items.length?'打开录制草稿':'进入录制练习区','tdRecord()','right')}</div></div>`
 return (diRec()?`<div class="diRecording flex"><span class="diRed">●　${um().rc.phase}</span><b class="rcTime grow">${rcFmt(rcMs())}</b>${btn(rcOn()?'暂停':'继续',rcOn()?'rcPause()':'rcStart()',rcOn()?'pause':'play') }${btn('结束','rcStop();diOpen(false)','stop')}</div>`:'')+(a.length?a.map(tdRow).join(''):`<div class="diEmpty">${I('pulse')}<b>暂无运行任务</b>${btn('启动自动化',"diTab('启动')",'plus')}</div>`)}
 function tdPanel(a){
+if(di.session)return skyPanel()
 let group=a.some(i=>activeRuns[i].groupPause)
-return `<div class="tdPanel"><div class="tdHead flex">${diDrag()}${['任务','启动','录制','最近'].map(t=>`<button class="${di.tab===t?'tdTab':''}" onpointerenter="tdHover('${t}')" onpointerleave="clearTimeout(tide.tabTimer)" onclick="diTab('${t}')">${t}${t==='任务'?' '+a.length:''}</button>`).join('')}<span class="grow"></span>${diBtn('灵动岛设置','tideSettings()','settings') }${diBtn(di.pinned?'取消固定':'固定展开','di.pinned=!di.pinned;island()','pin',di.pinned?'diPin':'')}${diBtn('收起','diOpen(false)',tide.edge==='底部'?'down':'up')}</div>
-<div class="diBody">${tdContent(a)}</div>
-<div class="tdFoot flex">${btn(di.block?'恢复触发':'暂停触发','diTrigger()','power',di.block?'diGold':'','控制新的自动触发')}${a.length?btn(group?'恢复运行':'暂停运行','diBatch()',group?'play':'pause','','仅恢复统一暂停的任务'):''}<span class="grow"></span>${btn('急停','diPanic()','stop','diPanic','停止全部并暂停新触发')}</div></div>`}
+return `<div class="tdPanel"><div class="tdHead flex">${diDrag()}${['任务','启动','录制','最近'].map(t=>`<button class="${di.tab===t?'tdTab':''}" onpointerenter="tdHover('${t}')" onpointerleave="clearTimeout(tide.tabTimer)" onclick="diTab('${t}')">${t}${t==='任务'?' '+a.length:''}</button>`).join('')}<span class="grow"></span>${variant==='A'&&!window.workspaceStore?diBtn('开启兔眼模式','openRabbitEye()','spark','skyLaunch'):''}${diBtn('灵动岛设置','tideSettings()','settings') }${diBtn(di.pinned?'取消固定':'固定展开','di.pinned=!di.pinned;island()','pin',di.pinned?'diPin':'')}${diBtn('收起','diOpen(false)',tide.edge==='底部'?'down':'up')}</div>
+<div class="diBody">${!a.length&&di.tab==='任务'&&cur()?.demoRole&&!diRec()?btn('启动其他自动化',"diTab('启动')",'plus','bare'):tdContent(a)}${typeof agentIsland==='function'&&variant==='A'&&di.tab==='任务'?agentIsland():''}</div>
+<div class="tdFoot flex">${btn(di.block?'恢复触发':'暂停触发','diTrigger()','power',di.block?'diGold':'','控制新的自动触发')}${a.length&&!a.every(i=>activeRuns[i].agent?.wait)?btn(group?'恢复运行':'暂停运行','diBatch()',group?'play':'pause','','仅恢复统一暂停的任务'):''}<span class="grow"></span>${btn('急停','diPanic()','stop','diPanic','停止全部并暂停新触发')}</div></div>`}
 function tdHover(t){clearTimeout(tide.tabTimer);if(tide.autoTab)tide.tabTimer=setTimeout(()=>{if(openRun&&di.tab!==t)diTab(t)},220)}
 function island(){
 let a=diIds();if(!a.includes(di.pick))di.pick=a[0]
@@ -3792,7 +3812,7 @@ $('#qs').addEventListener('mousedown',e=>{if(e.target.closest('button'))e.preven
 
 let nc
 const ncPresets=[
-['空白宏','从第一条指令开始','plus','#89baff',[]],
+['空白流程','从第一条指令开始','plus','#89baff',[]],
 ['按键序列','依次按下两个按键','key','#bea1fe',[[4,'F'],[3,'300 ms'],[4,'Enter']]],
 ['定点点击','激活窗口后点击坐标','mouse','#62cdb2',[[0,'游戏客户端'],[3,'500 ms'],[2,'640, 360',{source:'坐标',button:'左键',count:'单击'}]]],
 ['快捷输入','输入文字并发送','edit','#f0b16a',[[5,'你好'],[3,'200 ms'],[4,'Enter']]]]
@@ -3802,11 +3822,11 @@ let ncId=-100
 function createNew(folder){
 if(ncId<0)ncId=add('新建内容',-1,4)
 if(!nc){
-let p=parent();if(db[p]?.k!==-1||db[p].trashed)p=kids(-1).find(i=>db[i].k===-1)??-1;if(id===cm.root&&folder)p=-1
-nc={folder:!!folder,p,base:p,t:0,n:['',''],child:p<0&&!folder,sub:p<0?'我的自动化':'',busy:false,from:id}
+ let p=parent();if(db[p]?.k!==-1||db[p].trashed||db[p].wsExample)p=kids(-1).find(i=>db[i].k===-1&&!db[i].wsExample)??-1;if(id===cm.root&&folder)p=-1
+nc={folder:!!folder,p,base:p,t:0,n:['','','','',''],kind:folder?1:0,child:p<0&&!folder,sub:p<0?'我的自动化':'',busy:false,from:id}
 }
 if(id!==ncId)nc.from=id
-if(folder!==undefined)nc.folder=folder
+if(folder!==undefined){nc.folder=folder;nc.kind=+folder}
 if(!nc.folder&&!nc.child&&nc.p<0)nc.p=nc.base
 go(ncId,true);$('#ncName')?.focus()
 }
@@ -3819,9 +3839,10 @@ nc=null
 if(next!=null){if(!tabs.includes(next))tabs.splice(Math.max(0,at),0,next);go(next,true)}
 else render()}
 function ncCancel(){if(!nc)return;ncLeave(id===ncId?(tabs.includes(nc.from)?nc.from:tabs.find(i=>i!==ncId)??wsHome):null)}
+const ncFeatures=['用快捷键呼出轮盘，选择要运行的自动化。','把常用自动化放在桌面浮窗中，点击即可运行。','将一个按键映射到其他按键或操作。']
 function ncSide(){
 let {p,folder:f,t,child}=nc,a=ncPresets[t]
-return `<h4>创建位置</h4><p>${esc(ncPath(p))}${child&&!f?' / '+esc(nc.sub||'新文件夹'):''}</p><hr><h4>生效条件</h4><p>${ncHint(p)}</p><hr>${f?'<h4>可配置功能</h4>'+types.map((x,i)=>'<p class="flex">'+I(icons[i])+x+'</p>').join(''):`<h4>${a[0]} · ${a[4].length} 步</h4>${a[4].map(([k,v],j)=>`<p class="flex">${j+1}　${I(si[k])} ${steps[k]}<span class="grow"></span>${v}</p>`).join('')||'<p>创建后打开指令库，直接添加第一条指令。</p>'}<hr><h4>触发方式</h4><p>手动触发</p>`}`}
+return `<h4>创建位置</h4><p>${esc(ncPath(p))}${child&&!f?' / '+esc(nc.sub||'新文件夹'):''}</p><hr><h4>生效条件</h4><p>${ncHint(p)}</p><hr>${nc.kind>=2?'<h4>'+types[nc.kind-2]+'</h4><p>'+ncFeatures[nc.kind-2]+'</p>':f?'<h4>可配置功能</h4>'+types.map((x,i)=>'<p class="flex">'+I(icons[i])+x+'</p>').join(''):`<h4>${a[0]} · ${a[4].length} 步</h4>${a[4].map(([k,v],j)=>`<p class="flex">${j+1}　${I(si[k])} ${steps[k]}<span class="grow"></span>${v}</p>`).join('')||'<p>创建后打开指令库，直接添加第一条指令。</p>'}<hr><h4>触发方式</h4><p>手动触发</p>`}`}
 function ncHint(p){
 let i=p
 while(i>=0){if(db[i].cond)return '继承「'+esc(db[i].n)+'」的生效条件 · '+esc(db[i].cond);i=db[i].p}
@@ -3830,48 +3851,57 @@ function ncSuggest(p,n){
 let taken=kids(p).map(i=>db[i].n.toLowerCase()),s=n,k=1
 while(taken.includes(s.toLowerCase()))s=n+' ('+(++k)+')'
 return s}
-function ncDefault(){return nc.folder?'新建文件夹':nc.t?ncPresets[nc.t][0]:'未命名宏'}
-function ncType(f){nc.folder=f;if(!f&&nc.p<0&&!nc.child)nc.p=nc.base;ncDraw()}
+function ncDefault(){return nc.kind>=2?types[nc.kind-2]:nc.folder?'新建文件夹':nc.t?ncPresets[nc.t][0]:'未命名自动化'}
+function ncType(kind){nc.kind=kind;nc.folder=kind===1;if(!nc.folder&&nc.p<0&&!nc.child)nc.p=nc.base;ncDraw()}
 function ncChild(){nc.child=!nc.child;if(!nc.child&&nc.p<0)nc.p=nc.base;ncDraw(nc.child?'ncSub':'ncName')}
 function ncDraw(focus='ncName'){
-let {folder:f,t,p,child}=nc,a=ncPresets[t],v=nc.n[+f]
+let {folder:f,t,p,child}=nc,a=ncPresets[t],v=nc.n[nc.kind],demo=variant==='A'&&typeof openRabbitEye==='function'
+let kinds=['自动化','文件夹',...types],glyphs=['bolt','folder',...icons]
 $('#nc').innerHTML=`<div class="ncHead flex"><h2 class="grow">新建内容</h2><small>切换标签页会保留草稿</small></div>
-<div class="ncKinds flex">${['宏','文件夹'].map((s,i)=>`<button class="bare ${i===+f?'ncOn':''}" aria-pressed="${i===+f}" onclick="ncType(${!!i})">${I(i?'folder':'bolt')}${s}</button>`).join('')}</div>
+<div class="ncKinds flex">${(demo?[0,2,3,4,1]:[0,1]).map(i=>`<button class="bare ${i===nc.kind?'ncOn':''}" aria-pressed="${i===nc.kind}" onclick="ncType(${i})">${I(glyphs[i])}${kinds[i]}</button>`).join('')}
+</div>
 <div class="ncForm">
-<label for="ncName">名称</label><input id="ncName" autocomplete="off" maxlength="80" value="${esc(v)}" placeholder="${esc(ncSuggest(child&&!f?-2:p,ncDefault()))}" oninput="nc.n[+nc.folder]=this.value;ncCheck()">
+<label for="ncName">名称</label><input id="ncName" autocomplete="off" maxlength="80" value="${esc(v)}" placeholder="${esc(ncSuggest(child&&!f?-2:p,ncDefault()))}" oninput="nc.n[nc.kind]=this.value;ncCheck()">
 <label for="ncDest">位置</label><div class="flex"><select class="grow" id="ncDest" onchange="nc.p=+this.value;ncDraw('ncDest')">${(f||child?[-1]:[]).concat(ids().filter(i=>db[i].k<0)).map(i=>`<option value="${i}" ${i===p?'selected':''}>${esc(ncPath(i))}</option>`).join('')}</select>${f?'':btn(child?'不建子文件夹':'新文件夹','ncChild()','folder','bare ncSubBtn')}</div>
 ${!f&&child?`<label for="ncSub">子文件夹</label><input id="ncSub" placeholder="输入文件夹名称" maxlength="80" value="${esc(nc.sub)}" oninput="nc.sub=this.value;ncCheck()">`:''}
 </div>
-${f?`<div class="ncFolder"><b>${I('folder')} 文件夹概览</b><p>可以存放宏和子文件夹，也可以给同一文件夹配置多种功能。</p><div class="flex">${types.map((t,i)=>'<span>'+I(icons[i])+' '+t+'</span>').join('')}</div></div>`:`<div class="ncHeading flex"><b class="grow">宏模板</b><small>手动触发</small></div><div class="ncGrid">${ncPresets.map(([title,desc,icon,color],i)=>`<button style="--tone:${color}" class="bare ${t===i?'ncChosen':''}" aria-pressed="${i===t}" onclick="nc.t=${i};ncDraw()"><span class="ncGlyph">${I(icon)}</span><span class="grow">${title}<small>${desc}</small></span>${i===t?I('check'):''}</button>`).join('')}</div>
-${t?`<div class="ncSteps flex">${a[4].map(([k,s])=>`<span>${I(si[k])} ${s}</span>`).join(I('right'))}</div>`:''}`}
+${nc.kind>=2?`<div class="ncFolder"><b>${I(glyphs[nc.kind])} ${kinds[nc.kind]}</b><p>${ncFeatures[nc.kind-2]}</p></div>`:f?`<div class="ncFolder"><b>${I('folder')} 文件夹概览</b><p>可以存放自动化和子文件夹，也可以给同一文件夹配置多种功能。</p><div class="flex">${types.map((t,i)=>'<span>'+I(icons[i])+' '+t+'</span>').join('')}</div></div>`:`<div class="ncHeading flex"><b class="grow">起始模板</b><small>创建后可继续编辑</small></div><div class="ncGrid">${ncPresets.map(([title,desc,icon,color],i)=>`<button style="--tone:${color}" class="bare ${t===i?'ncChosen':''}" aria-pressed="${i===t}" onclick="nc.t=${i};ncDraw()"><span class="ncGlyph">${I(icon)}</span><span class="grow">${title}<small>${desc}</small></span>${i===t?I('check'):''}</button>`).join('')}</div>
+${a[5]?`<div class="ncSteps flex">${a[5]}</div>`:t?`<div class="ncSteps flex">${a[4].map(([k,s])=>`<span>${I(si[k])} ${s}</span>`).join(I('right'))}</div>`:''}`}
 <div class="ncMsg flex" id="ncMsg" role="status"></div>
-<div class="ncEnd flex">${btn('从文件导入','ncImport()','folder','bare')}<div class="grow"></div>${btn('取消','ncCancel()')}<button id="ncSubmit" class="pri" onclick="ncMake()">创建${f?'文件夹':'宏'} ${I('enter')}</button></div>`
+<div class="ncEnd flex">${btn('从文件导入','ncImport()','folder','bare')}<div class="grow"></div>${btn('取消','ncCancel()')}<button id="ncSubmit" class="pri" onclick="ncMake()">创建${kinds[nc.kind]} ${I('enter')}</button></div>`
 ncCheck()
 if(!focus)return;let el=$('#'+focus);el.focus();if(el.tagName==='INPUT')el.select()
 }
 function ncImport(){let p=nc.p;ncLeave(nc.from);pxOpen(0);if(p>=0)px.dest=p;render()}
 function ncCheck(){
-let {p,folder:f}=nc,child=!f&&nc.child,sub=nc.sub.trim(),n=nc.n[+f].trim(),issue='',target=child?-2:p
+let {p,folder:f}=nc,child=!f&&nc.child,sub=nc.sub.trim(),n=nc.n[nc.kind].trim(),issue='',target=child?-2:p
 if(!n)n=ncSuggest(target,ncDefault())
 if(db[p]?.trashed||(!f&&!child&&p<0))issue='请先选择或新建文件夹';else if(child&&!sub)issue='请输入子文件夹名称'
+else if(db[p]?.wsExample)issue='示例仅供体验，请选择库中的文件夹'
 else if(child&&ncSuggest(p,sub)!==sub)issue='该位置已有同名内容，请更换子文件夹名称'
 else if(ncSuggest(target,n)!==n)issue='该位置已有同名内容'
 $('#ncMsg').innerHTML=issue?`<span class="ncErr">${issue}</span>${issue==='该位置已有同名内容'?btn('使用 '+esc(ncSuggest(target,n)),'ncFix()','','link'):''}`:I('window')+ncHint(p)
 if($('.ncSide'))$('.ncSide').innerHTML=ncSide();$('#ncSubmit').disabled=!!issue
 return issue?null:{n,sub,child}}
-function ncFix(){nc.n[+nc.folder]=ncSuggest(nc.p,nc.n[+nc.folder].trim());ncDraw()}
+function ncFix(){nc.n[nc.kind]=ncSuggest(nc.p,nc.n[nc.kind].trim());ncDraw()}
 function ncMake(){
 if(nc.busy||!$('#nc'))return
 let data=ncCheck();if(!data)return
 nc.busy=true
 let {folder:f,p,t}=nc
 if(data.child)p=add(data.sub,p)
-let i=add(data.n,p,f?-1:3,f?'':'手动')
-if(!f)db[i].s=ncPresets[t][4].map(([k,v,m])=>treeStep(k,v,0,0,m))
+let k=nc.kind>=2?nc.kind-2:f?-1:3
+let i=add(data.n,p,k,['Alt + E','常驻显示','','手动'][k]||'')
+if(k===3){
+ let preset=ncPresets[t]
+ if(preset[6])preset[6](i)
+ else db[i].s=preset[4].map(([kind,v,m])=>treeStep(kind,v,0,0,m))
+}
+window.workspaceStore?.created(i,data.child?p:null)
 for(let j=p;j>=0;j=db[j].p)db[j].fold=false
 ncLeave(i);setContext(true)
-if(!f&&!t){railState().tool='指令库';openAux('工具')}
-else if(!f)focusLine(0)
+if(k===3&&!t){railState().tool='指令库';openAux('工具')}
+else if(k===3)focusLine(0)
 render();$('aside .nav.on')?.scrollIntoView({block:'nearest'});toast('已创建「'+data.n+'」')}
 $('#app').addEventListener('keydown',e=>{
 if($('#qs').open||!$('#nc')||e.isComposing||e.keyCode===229)return
@@ -4194,6 +4224,7 @@ return a.map(i=>dict.get(i))}
 function cmCommit(){
 let a=cm.sel.slice(),p=cm.dest,op=cm.op,all=cmDeep(a)
 if(!a.length||!op||op!=='复制'&&all.some(i=>activeRuns[i]))return
+if(op==='移动'&&a.some(i=>!!db[i].wsExample!==!!db[p]?.wsExample))return toast('示例与库中内容不能互相移动')
 if(op==='删除'){
 cm.bin.unshift({a,all,p:cmParent(),pins:pinned.filter(i=>all.includes(i))})
 for(let i of all)db[i].trashed=true
@@ -4810,8 +4841,28 @@ function svBoot(){
  if(recovered.length){let i=recovered.find(k=>svErrors(k).length)||recovered[0];go(i,true);cur().v=0;let j=S().findIndex(x=>svErrors(i).some(e=>e.uid===x[2].uid));if(S().length)focusLine(Math.max(0,j));else clearSelection();toast('已恢复 '+recovered.length+' 个宏的指令记录')}
  else focusLine(8)
 }
+function svWaitValue([k,v,m]){
+ let raw=String(m.vx??v.replace(/ ms$/,'')).trim()
+ return k===3&&!m.p&&(!m.vxMode||m.vxMode==='固定值')&&/^\d+$/.test(raw)&&Number(raw)<=3600000?raw:null
+}
+const keyboardSteps=[4,8,9,10]
+function svWheel(v){
+ const match=/^向([上下左右])\s*([1-9]\d*)\s*格$/.exec(v)
+ if(!match)return null
+ const [,dir,n]=match
+ return {delta:('下左'.includes(dir)?'-':'')+n,horizontal:'左右'.includes(dir)}
+}
+function svMouse([k,v]){
+ return k===2||k===6||k===7&&!!svWheel(v)
+}
+function svLimit(i){
+ if(db[i].storedSteps==null)return ''
+ return db[i].s.some(row=>row[2].p||(row[0]!==storedKind&&row[0]!==5&&!keyboardSteps.includes(row[0])&&!svMouse(row)&&svWaitValue(row)===null))?'未保存 · 含暂不支持的编辑':''
+}
 function svStatus(){
  if(!svReady)return ''
+ let limit=svLimit(id)
+ if(limit)return btn(limit,'svPanel()','clock','bare svState svBad','指令未写入自动化库')
  let v=svState(),n=svErrors(id).length
  let t=n?n+' 项待修正':v.status,icon=n?'edit':v.status==='保存失败'?'undo':v.status==='保存中…'?'clock':v.status==='初始版本'?'clock':'check'
  return btn(t,'svPanel()',icon,'bare svState '+(n||v.status==='保存失败'?'svBad':''),'保存与恢复 · Ctrl+S 立即保存').replace('<button ','<button aria-live="polite" ')
@@ -4843,6 +4894,20 @@ function svFlush(i=id,manual=false){
  let rows=db[i].s,prev=v.versions[0].rows,items=v.versions.slice()
  if(svHash(prev)!==svHash(rows))items.unshift({t:svNow(),title:v.reason||svTitle(prev,rows),rows:svCopy(rows)})
  items=items.slice(0,12)
+ if(db[i].storedSteps!=null){
+ let limit=svLimit(i)
+ if(limit){svRefresh(i);if(manual)toast(limit);return}
+ let hash=v.hash
+ v.status='保存中…';svRefresh(i)
+ Promise.resolve(window.workspaceStore?.save()??true).then(ok=>{
+ if(hash!==v.hash)return
+ if(ok){v.versions=items;v.reason=''}
+ v.status=ok?'已保存':'保存失败';svRefresh(i)
+ if(manual&&i===id&&ok)toast(svErrors(i).length?'已保存有效指令，仍有输入待修正':'已保存到自动化库')
+ if(id===i&&$('.svPanel[data-index]'))svPanel()
+ })
+ return
+ }
  let data={base:svBase.has(i),name:db[i].n,versions:items,errors:svCopy(v.errors)}
  try{
  if(v.fail)throw Error('demo')
@@ -4857,14 +4922,14 @@ function svFlush(i=id,manual=false){
 window.addEventListener('pagehide',()=>{for(let i of svMap.keys())svFlushIf(i)})
 function svDiff(old,rows){
  let result=[],before=new Map(old.map((x,j)=>[x[2].uid,{x,j}])),after=new Map(rows.map((x,j)=>[x[2].uid,{x,j}]))
- function describe(r){if(!r)return '—';let [k,v,m]=r.x;return lineNo(r.j)+' · '+steps[k]+'　'+(k===25?m.times+' 次':v)+(k===1?' · '+(m.match||90)+'% → '+m.out:'')+(m.off?' · 已禁用':'')+(m.bp?' · 断点':'')+(m.note?' · '+m.note:'')}
+ function describe(r){if(!r)return '—';let [k,v,m]=r.x;return lineNo(r.j)+' · '+(m.label||steps[k])+'　'+(k===25?m.times+' 次':v)+(k===1?' · '+(m.match||90)+'% → '+m.out:'')+(m.off?' · 已禁用':'')+(m.bp?' · 断点':'')+(m.note?' · '+m.note:'')}
  for(let uid of new Set([...before.keys(),...after.keys()])){
  let p=before.get(uid),q=after.get(uid),x=q||p
  let moved=p&&q&&p.j!==q.j&&old.length===rows.length
  if(p&&q&&svHash(p.x)===svHash(q.x)&&!moved)continue
  let extra=[]
  if(p&&q)for(let [k,label] of Object.entries({hold:'按住时长',area:'区域',button:'按键',count:'点击次数',arm:'分支',p:'父步骤',asset:'图片',vxMode:'取值方式',winMode:'窗口匹配'}))if(p.x[2][k]!==q.x[2][k])extra.push(label+' '+(p.x[2][k]??'默认')+' → '+(q.x[2][k]??'默认'))
- result.push({title:(!p?'新增':!q?'删除':moved&&svHash(p.x)===svHash(q.x)?'移动':'修改')+'「'+steps[x.x[0]]+'」',before:describe(p),after:describe(q),extra:extra.join(' · ')})
+ result.push({title:(!p?'新增':!q?'删除':moved&&svHash(p.x)===svHash(q.x)?'移动':'修改')+'「'+(x.x[2].label||steps[x.x[0]])+'」',before:describe(p),after:describe(q),extra:extra.join(' · ')})
  }
  return result
 }
@@ -4925,13 +4990,17 @@ function svRetry(){svFlush(id,true);svPanel()}
 function svPanel(){
  let v=svState(),errors=svErrors(id)
  let status=v.status==='保存失败'?'保存失败，修改仍在当前页面。请重试。':errors.length?'待修正的输入与有效版本分开保留。':v.status==='初始版本'?'尚未修改指令。':v.status==='保存中…'?'正在保存最近的修改…':'已保留有效指令，可在本标签页刷新恢复。'
- let html=`<div class="svPanel" data-index><div class="flex spread"><b>${v.status}</b>${btn(v.status==='保存失败'?'重试':'立即保存','svRetry()','save',v.status==='保存失败'?'pri':'bare')}</div><p>${status}</p>
+ let real=cur().storedSteps!=null,limit=svLimit(id)
+ if(limit)status='本宏的指令未写入自动化库。请撤销暂不支持的编辑。已有的只读指令可以保留。'
+ else if(real&&errors.length)status='待修正的输入仅在本次编辑中保留。'
+ else if(real&&v.status==='已保存')status='有效指令已写入自动化库。'
+ let html=`<div class="svPanel" data-index><div class="flex spread"><b>${limit||v.status}</b>${btn(v.status==='保存失败'?'重试':'立即保存','svRetry()','save',v.status==='保存失败'?'pri':'bare')}</div><p>${status}</p>
  ${errors.length?'<h4>待修正　'+errors.length+'</h4>'+errors.map(e=>{let j=S().findIndex(r=>r[2].uid===e.uid);return `<button class="svIssue bare" onclick="svFocus(${e.uid})"><b>${lineNo(j)}　${steps[S()[j][0]]}</b><small>${esc(e.msg)}</small></button>`}).join(''):''}
  <div class="flex svAct"><button class="bare" onclick="back(false)" ${!undo[id]?.length&&!errors.length||dbLive()?'disabled':''}>${I('undo')} 撤销</button><button class="bare stRedo" onclick="back(true)" ${!redo[id]?.length||dbLive()?'disabled':''}>${I('undo')} 重做</button></div>
  <h4>指令版本　${v.versions.length}</h4>
  ${v.versions.map((x,j)=>`<button class="bare svVersion" onclick="svPreview(${j})"><span class="grow clip">${esc(x.title)}<small>${x.t}　·　${x.rows.length} 条指令</small></span>${!j&&svHash(x.rows)===svHash(S())?'<small>当前</small>':I('right')}</button>`).join('')}
  <p>最近 12 个版本 · 仅本标签页。只恢复宏指令，图片文件需重新选择。</p>
- <details><summary>体验保存异常</summary><p>模拟一次写入失败，点「重试」可重新保存。</p>${btn('模拟保存失败','svState().fail=true;svFlush();svPanel()','undo','nav')}</details></div>`
+ ${real?'':`<details><summary>体验保存异常</summary><p>模拟一次写入失败，点「重试」可重新保存。</p>${btn('模拟保存失败','svState().fail=true;svFlush();svPanel()','undo','nav')}</details>`}</div>`
  dockPanel('保存与恢复',html)
 }
 function svPreview(j){
@@ -5397,7 +5466,7 @@ function rnBatch(){
 }
 function rnPause(i){
  let r=activeRuns[i];if(!r||r.blur)return
- if(r.groupPause)r.groupPause=false;else r.pause=!r.pause
+ if(r.groupPause)r.groupPause=false;else {if(r.agent)r.agent.manual=false;r.pause=!r.pause}
  rnPick(i);island()
 }
 function rnRun(i){
@@ -5907,17 +5976,20 @@ function wsEmptyNav(){return focusOnly?btn('查看全部','focusOnly=false;refre
 function wsFolderEmpty(){return '<div class="uBlank">'+(cm.find?'没有匹配的内容'+btn('清除筛选','cmReset();render()','','bare pLink'):'<b>文件夹还是空的</b><p>将相关的宏放在一起，共用生效条件。</p>'+btn('新建宏','createNew(false)','plus','pri')+btn('新建子文件夹','createNew(true)','folder','bare'))+'</div>'}
 function wsExamples(){
  wsSeen=true
+ const first=!wsSample
  if(!wsSample){db.forEach(d=>delete d.wsHidden);wsSample=true;tfDemo();pinned=[...new Set([...pinned,1])]}
  go(0,true);go(2,true);go(1,true);setContext(true);cur().v=0;focusLine(Math.min(2,S().length-1))
+ if(first)wsSetupExample()
 }
 function wsWelcome(){
  let open=tabs.filter(wsValid),closed=wsClosed.filter(j=>wsValid(j)&&!open.includes(j)),list=open.length?open:closed.length?closed:wsLast.filter(wsValid)
- let title=!wsSeen?'从一个宏开始':open.length?'继续工作':'没有打开的标签页'
+ let title=!wsSeen?'开始使用若梦兔':open.length?'继续工作':'没有打开的标签页'
  let entry=(t,desc,icon,action)=>`<button class="bare wsAction" onclick="${action}">${I(icon)}<span>${t}<small>${desc}</small></span>${I('right')}</button>`
- return `<div class="wsWelcome"><div class="wsKicker">${logo} 若梦兔工作台</div><div class="flex spread"><h1>${title}</h1>${btn('新建宏','wsSeen=true;createNew(false)','plus','pri')}</div>
+ return `<div class="wsWelcome"><div class="wsKicker">${logo} 若梦兔工作台</div><div class="flex spread"><h1>${title}</h1>${btn('新建内容','wsSeen=true;createNew(false)','plus','pri')}</div>
  ${list.length?`<div class="flex spread wsSection"><b>${open.length?'已打开':closed.length?'最近关闭':'最近使用'}</b>${closed.length&&!open.length?btn('恢复全部','wsRecover()','undo','bare pLink'):''}</div>${list.slice(0,5).map(i=>`<button class="bare wsLine" onclick="wsReopen(${i})">${I(ic(i))}<span class="clip">${name(i)}</span><small class="clip">${esc(cmLoc(db[i].p))}</small>${I(wsPins.includes(i)?'pin':'right')}</button>`).join('')}`:''}
  <div class="wsSection">${list.length?'开始新任务':'快速开始'}</div>
  ${entry('录制操作','在练习区完成一遍操作，再整理成宏。','dot','wsRecord()')}
+ ${variant==='A'&&!window.workspaceStore?entry('文件整理示例','试运行文件整理，体验动态决策和人工接管。','pulse','openAgentDemo()'):''}
  ${entry('体验示例','打开「自动拾取」，查看循环、条件判断和宏调用。','bolt','wsExamples()')}
  ${entry('导入方案','从本地 JSON 文件预览内容，再决定是否导入。','folder','wsImport()')}
  <div class="flex spread wsBottom">刷新后恢复标签页${btn('','wsAuto=!wsAuto;render()','','switch '+(wsAuto?'yes':''),'刷新后恢复标签页')}</div></div>`
@@ -5936,6 +6008,7 @@ function wsImport(){
 function wsSchedule(){clearTimeout(wsTimer);wsTimer=setTimeout(wsSave,240)}
 function wsSave(){
  if(!wsReady)return
+ if(window.workspaceStore)return window.workspaceStore.save()
  try{
  wsRemember()
  let data={db,tabs:tabs.filter(wsValid),id,wsAuto,wsSeen,wsSample,wsPins,wsLast,wsPositions,wsClosed,pinned,stLast,savedChoice,rails:workRails,seq,tgSeq,nc,ncId,extra:[...uStore].map(([i,v])=>[i,{tgCfg:v.tgCfg,tgRules:v.tgRules,tgId:v.tgId}])}
@@ -5944,7 +6017,7 @@ function wsSave(){
 }
 window.addEventListener('pagehide',wsSave)
 function wsBoot(){
- try{wsSaved=JSON.parse(sessionStorage.getItem(wsKey))}catch{}
+ if(!window.workspaceStore)try{wsSaved=JSON.parse(sessionStorage.getItem(wsKey))}catch{}
  wsHome=add('工作区',-1,4)
  if(wsSaved){
  let w=wsSaved
@@ -5957,8 +6030,9 @@ function wsBoot(){
  id=wsAuto&&tabs.includes(w.id)?w.id:wsHome
  for(let d of db){if(d.k===3&&[3,4,5].includes(d.v))d.v=0;for(let row of d.s)if(row[2]?.asset)row[2].rxMissing=true}
  }else{
- svBoot();db.forEach((d,i)=>{if(d.k<=3&&i!==cm.root)d.wsHidden=true})
+ svBoot();db.forEach((d,i)=>{if(d.k<=3&&i!==cm.root)d.wsHidden=d.wsExample=true})
  tabs=[];id=wsHome;pinned=[];stLast=[]
+ window.workspaceStore?.restore()
  }
  wsReady=true;trail=[id];recent=[];pos=0;preview=-1
  if(id===wsHome)railState().hidden=true
@@ -6036,9 +6110,8 @@ function edText(j,t,rows){
 document.addEventListener('dragstart',()=>document.body.classList.add('edDrag'))
 for(let ev of ['drop','dragend'])document.addEventListener(ev,()=>document.body.classList.remove('edDrag'),true)
 document.body.classList.toggle('edNoNum',!edNumbers)
-steps[25]='循环';steps[24]='如果';wsBoot()
-if(!wsSaved){
- wsExamples()
+steps[25]='循环';steps[24]='如果'
+function wsSetupExample(){
  let g=++seq
  for(let j of [0,1])Object.assign(meta(j),{edG:g,edTitle:'循环拾取'})
  g=++seq
@@ -6049,5 +6122,378 @@ if(!wsSaved){
  svMap.delete(1);svState(1)
  focusLine(3);tgTab(1)
 }
+if(window.workspaceStore)window.workspaceStore.open(wsBoot)
+else wsBoot()
 
+</script>
+<!-- 以下样式和交互仅用于布局 A 的浏览器演示。 -->
+<style>
+.flow .cmdIcon.agentIcon{color:var(--c)}
+.flow .cmdIcon.agentIcon.dynamic{color:var(--lav)}
+.flow:has(.agentIcon) .fvNow,.dbSide:has(.agentActions) .green{color:var(--green)}
+.dbSide:has(.agentActions) .dbBadge{color:var(--c)}
+.dbSide:has(.agentActions) .dbSub small{font-weight:400}
+.dbSide:has(.agentActions) .dbKV span:last-child{flex-shrink:0}
+.agentActions{display:flex;gap:6px;align-items:center;margin:6px 0 10px;flex-wrap:wrap}
+.dbSide .agentActions button{min-height:32px;border:1px solid var(--b);border-radius:7px}
+.dbSide .agentActions .bare:hover{background:var(--l);color:var(--c);border-color:var(--c)}
+:is(.agentActions,.agentGoal) :is(button,input):focus-visible{outline:2px solid var(--blue,var(--c));outline-offset:2px}
+#diShell .agentGoal input::placeholder{color:var(--mut)}
+#diShell .agentActions button:hover{background:var(--fill);color:var(--blue)}
+@media(pointer:coarse){.dbSide .agentActions button,#diShell .agentActions button,#diShell .agentGoal :is(button,input){min-height:44px}}
+.agentActions button{font-size:12px;padding:6px 7px;gap:4px;flex:1;justify-content:center;white-space:nowrap}
+.agentActions button svg{width:14px;height:14px}
+.dbSide .agentActions{container-type:inline-size}
+@container (max-width:258px){.agentActions button svg{display:none}}
+#diShell .agentActions{margin:3px 7px}
+#diShell .agentActions button{padding:5px 6px;background:var(--fill);border-radius:9px}
+#diShell .agentActions button.pri{color:var(--tint)}
+@media(max-height:785px){
+ #diShell .tdPanel:has(.agentGoal){padding-block:4px}
+ #diShell .tdPanel:has(.agentGoal) .tdTask{padding-block:3px}
+ #diShell .tdPanel:has(.agentGoal) :is(.diBody,.tdHead,.tdFoot,.agentGoal,.agentActions button){padding-block:2px}
+ #diShell .tdPanel:has(.agentGoal) .tdDetail:not(form){padding-block:0}
+}
+#diShell .agentGoal{padding:6px 8px}
+#diShell .agentComposer{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:8px;padding:4px 4px 4px 12px;background:var(--fill);border:1px solid var(--line);border-radius:13px}
+#diShell .agentComposer:focus-within{border-color:var(--blue)}
+#diShell .agentComposer label{margin:0;color:var(--mut);font-size:13px;white-space:nowrap}
+#diShell .agentGoal input{width:100%;min-width:0;padding:5px 0;border:0;background:transparent;color:var(--fg);font-size:14px;outline:none;box-shadow:none}
+#diShell .agentComposer:has(input:focus-visible){box-shadow:0 0 0 1px var(--blue)}
+#diShell .agentGoal button{min-width:76px;min-height:34px;gap:5px;padding:6px 12px;border-radius:9px;background:var(--blue);color:#101928;font-size:13px;font-weight:600;white-space:nowrap}
+#diShell[data-theme="月白"] .agentGoal button{color:white}
+#diShell .agentGoal button:hover{background:color-mix(in srgb,var(--blue) 86%,var(--fg))}
+#diShell .agentGoal button:active{box-shadow:inset 0 0 0 2px currentColor}
+#diShell .agentGoal button:focus-visible{outline:2px solid var(--fg);outline-offset:1px}
+#diShell .agentHint:not(:empty){margin:5px 4px 0;color:var(--pause);font-size:12px}
+body #nc .ncKinds{flex-wrap:wrap}
+body aside .foot .skyGlobal{position:relative;flex:0 0 31px;height:31px;padding:0;justify-content:center}
+body aside .skyGlobal[aria-pressed=true]{color:var(--c);background:color-mix(in srgb,var(--c) 12%,transparent)}
+body aside .foot .skyGlobal[aria-pressed=true] svg{color:var(--c)}
+body aside .skyGlobal[aria-pressed=true]::after{content:"";position:absolute;right:3px;top:3px;width:5px;height:5px;border-radius:50%;background:var(--c)}
+body #nc .ncGrid{grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr))}
+ #diShell .skyBar>svg{color:var(--blue)}
+#diShell .skySession{padding:10px 13px 13px;font-size:13px}
+#diShell .skyBar{gap:7px;min-height:29px}
+.skyBar small{color:var(--mut);font-size:11px}
+.skyStatus{color:var(--blue);font-size:12px}
+#diShell .skyBar .diPanic{padding:5px 8px;font-size:12px}
+.skyReply{margin:10px 3px;line-height:1.55;overflow-wrap:anywhere}
+#diShell .skyActions{gap:6px;margin:0 0 10px}
+#diShell .skyActions button{font-size:12px;padding:6px 10px;border-radius:8px;background:var(--hover);border:1px solid var(--line)}
+#diShell .skyActions button:first-child,#diShell .skyActions button:hover{color:var(--blue);background:color-mix(in srgb,var(--blue) 13%,transparent)}
+#diShell .skySession form{padding:4px 5px 4px 11px;background:color-mix(in srgb,var(--fg) 6%,transparent);border:1px solid var(--line);border-radius:12px}
+#diShell .skySession form:focus-within{border-color:var(--blue)}
+#diShell .skySession input{flex:1;min-width:0;color:var(--fg);border:none;outline:none;background:transparent;box-shadow:none;padding:0;font-size:13px}
+#diShell .skySession form button{background:var(--blue);color:#101928;border-radius:9px;width:32px;height:31px;justify-content:center}
+#skyMark{position:fixed;z-index:9990;pointer-events:none;border:2px solid #80c4ff;border-radius:14px;box-shadow:0 0 0 4px #70b3ff21,0 0 23px #448aff25}
+#skyMark span{position:absolute;right:0;bottom:calc(100% + 7px);display:flex;align-items:center;gap:5px;background:#a8d5ff;color:#102739;border-radius:8px;padding:4px 9px;font-size:12px;font-weight:600;white-space:nowrap}
+#skyMark svg{width:15px;height:15px}
+</style>
+<script>
+if(variant==='A' && location.hash==='#decision') location.replace('decision.html')
+// 仅浏览器布局 A 的演示，复用原型的宏行、运行时、调试轨迹和灵动岛。
+if(variant==='A' && location.hash==='#decision') location.replace('decision.html')
+const demoFiles=['差旅发票.jpg','采购合同.pdf','项目纪要.txt','扫描件.jpg']
+const demoKinds=['选择文件','动态决策','检查重名','动态决策','移动文件','核对结果','汇总结果']
+demoKinds.forEach((t,j)=>{steps[-2-j]=t;si[-2-j]=['folder','pulse','find','pulse','folder','check','clock'][j]})
+function agentRow(j,value){
+ return treeStep(storedKind,value,0,0,{label:demoKinds[j],type:'模拟文件操作',decision:j})
+}
+// 兔眼会话只读取本页控件。模拟口述使用本地示例，不调用麦克风。
+const skyNames=['按键序列','快捷输入','定点点击','动态决策','混合流程']
+function openRabbitEye(){
+ if(di.session)return
+ if(diIds().length||diRec())return toast('请先结束运行或录制，再进入兔眼模式')
+ clearTimeout(tide.tabTimer)
+ di.session={pin:di.pinned,stage:'ready',text:'想在工作台里做什么？',last:0}
+ $('.skyGlobal')?.setAttribute('aria-pressed','true')
+ di.pinned=true;diOpen(true);$('#skyText')?.focus()
+}
+function skyExit(){
+ const s=di.session;if(!s)return
+ clearTimeout(s.timer);$('#skyMark')?.remove()
+ $('.skyGlobal')?.setAttribute('aria-pressed','false')
+ delete di.session;diOpen(false);di.pinned=s.pin
+}
+function skyPanel(){
+ const s=di.session,hold=s.stage==='hold',busy=s.stage==='work',ready=s.stage==='confirm'
+ const options=hold?['继续','指给我看']:ready?['确认创建','改成快捷输入','我来接管']:busy?['我来接管','改成快捷输入']:['帮我建按键序列','指给我看','模拟口述']
+ return `<section class="tdPanel skySession">
+ <div class="flex skyBar">${diDrag()}${I('spark')}<b>兔眼</b><small>本地模拟</small><span class="grow"></span><span class="skyStatus">${hold?'已接管':busy?'操作中':ready?'等你确认':'会话中'}</span>
+ <button class="diPanic" onclick="skyExit()" title="结束会话（连按两次 Esc）">${I('stop')}结束</button></div>
+ <div class="skyReply" role="status">${esc(s.text)}</div>
+ <div class="skyActions flex">${options.map(x=>`<button onclick="skyAsk('${x}')">${x}</button>`).join('')}</div>
+ <form class="flex" onsubmit="event.preventDefault();skyAsk(this.elements.words.value)">
+ <input id="skyText" name="words" aria-label="兔眼指令" autocomplete="off" placeholder="${hold?'接管中，输入新指令或继续':'随时说出下一步，或输入「暂停」'}" onkeydown="event.stopPropagation()">
+ <button aria-label="发送" type="submit">${I('send')}</button></form></section>`
+}
+function skyMark(el,label){
+ $('#skyMark')?.remove();if(!el)return
+ el.scrollIntoView({block:'nearest'})
+ const box=document.createElement('div');box.id='skyMark'
+ box.innerHTML='<span>'+I('spark')+esc(label)+'</span>'
+ document.body.append(box)
+ function track(){
+  if(!box.isConnected)return
+  if(!el.isConnected){box.remove();return}
+  let r=el.getBoundingClientRect()
+  Object.assign(box.style,{left:r.x-4+'px',top:r.y-4+'px',width:r.width+8+'px',height:r.height+8+'px'})
+  requestAnimationFrame(track)
+ }
+ track()
+}
+function skySay(stage,text,el,label){
+ const s=di.session
+ clearTimeout(s.timer);s.stage=stage;s.text=text
+ skyMark(el,label);island()
+}
+function skyAsk(raw){
+ const s=di.session,q=raw.trim();if(!s||!q)return
+ $('#skyText').value=''
+ if(/退出|结束|停止/.test(q))return skyExit()
+ if(/接管|暂停|等一下/.test(q))return skySay('hold','你来操作。说「继续」时，我会重新查看当前页面。')
+ if(/确认创建/.test(q)&&s.stage==='confirm'){
+  if(!$('#ncSubmit')||nc.kind||nc.t!==s.pick||!ncCheck())return skySay('hold','草稿已经变化，请检查后再继续。')
+  const name=ncCheck().n
+  $('#ncSubmit').click()
+  return skySay('ready','已创建「'+name+'」。可以继续操作，或结束会话。')
+ }
+ if(/指给我看|在哪|标注/.test(q)){
+  const el=$('#nc .ncChosen')||$('#ncSubmit')||document.querySelector('aside [onclick*="createNew"]')
+  return skySay('ready',el?'已标出'+($('#nc')?'当前选择。你可以直接操作。':'新建入口。点击它可以选择内容类型。'):'点击左侧「新建」选择内容类型。',el,$('#nc')?'当前选择':'从这里新建')
+ }
+ if(q==='继续'){
+  if(!$('#nc')||nc.kind)return skySay('ready','已回到当前页面。可以输入「帮我建按键序列」。')
+  return skyReview()
+ }
+ const voice=q==='模拟口述'
+ const name=voice?'定点点击':skyNames.find(x=>q.includes(x))||(/按键/.test(q)?'按键序列':/点击/.test(q)?'定点点击':/输入文字/.test(q)?'快捷输入':'')
+ if(!name)return skySay('ready','本版可试「建混合流程」「改成定点点击」或「指给我看」。')
+ if(!$('#nc'))createNew(false)
+ if(nc.kind)ncType(0)
+ s.pick=ncPresets.findIndex(x=>x[0]===name)
+ const card=$('#nc').querySelectorAll('.ncGrid button')[s.pick]
+ skySay('work',voice?'模拟口述「帮我做一个定点点击」。':('正在选择「'+name+'」，保留已有名称和位置。'),card,'选择模板')
+ $('#skyText').focus()
+ s.timer=setTimeout(()=>{
+  if(!card.isConnected||diIds().length)return skySay('hold','工作台状态已变化，已暂停操作。')
+  nc.t=s.pick;ncDraw(null)
+  skySay('work','已选「'+name+'」，正在检查名称和创建位置。',$('#nc .ncChosen'),'已选择')
+  s.timer=setTimeout(skyReview,1700)
+ },1500)
+}
+function skyReview(){
+ if(!$('#nc')||nc.kind||diIds().length)return skySay('hold','页面已切换，已暂停操作。')
+ const data=ncCheck();if(!data)return skySay('hold','请先处理页面中的提示，再继续。',$('#ncMsg'),'需要检查')
+ di.session.pick=nc.t
+ skySay('confirm','将在「'+(data.child?data.sub:ncPath(nc.p))+'」创建「'+data.n+'」'+(ncPresets[nc.t][0]==='混合流程'?'，另建安全归档子流程。':'。'),$('#ncSubmit'),'等待确认')
+}
+if(variant==='A'){
+ document.addEventListener('keydown',e=>{
+  if(!di.session||e.key!=='Escape'||e.repeat)return
+  e.preventDefault();e.stopImmediatePropagation()
+  let now=Date.now()
+  if(now-di.session.last<1100)return skyExit()
+  di.session.last=now;skySay('hold','已暂停。再按一次 Esc 结束会话。')
+ },true)
+ for(const event of ['pointerdown','input','change','focusin'])document.addEventListener(event,e=>{
+  if(!di.session||!['work','confirm'].includes(di.session.stage)||!e.isTrusted||!e.target.closest('#app'))return
+  skySay('hold','已交给你操作。完成后点「继续」，我会检查当前草稿。')
+ },true)
+}
+if(variant==='A'){
+ const start=[[-2,'全部文件'],[-3,'识别分类 · OCR 优先']],end=[[-7,'检查归档位置'],[-8,'统计处理结果']]
+ function decisionTemplate(mixed){
+  let rows=[...start,...(mixed?[[16,'安全归档']]:[[-4,'目标文件夹'],[-5,'重名时先询问'],[-6,'保留原文件']]),...end]
+  return [mixed?'混合流程':'动态决策',mixed?'先分类，再调用归档流程':'按文件内容选择归档位置',mixed?'fork':'pulse',mixed?'#62cdb2':'#bea1fe',rows,
+   mixed?'模拟运行 · 同时创建可单独编辑的「安全归档」子流程。':'模拟运行 · 根据文件内容分类，遇到重名时等待确认。',
+   i=>{
+    let d=db[i];d.demoRole='template'
+    if(mixed){
+     const sub=add(ncSuggest(d.p,'安全归档'),d.p,3,'手动')
+     d.demoChild=sub;db[sub].demoRole='archive'
+     db[sub].s=[agentRow(2,'目标文件夹'),agentRow(3,'重名时先询问'),agentRow(4,'保留原文件')]
+     uPrepare(sub);um(sub)
+    }
+    d.s=rows.map(([k,v])=>k===16?treeStep(16,db[d.demoChild].n,0,0,{target:d.demoChild}):agentRow(-2-k,v))
+    uPrepare(i);um(i)
+   }]
+ }
+ ncPresets.splice(1,0,decisionTemplate(false),decisionTemplate(true))
+}
+function agentId(role='main'){return db.findIndex(d=>d.demoRole===role&&!d.trashed)}
+function openAgentDemo(start=false){
+ let i=agentId(),sub=agentId('sub')
+ if(i<0||sub<0){
+  const group=add('智能办公'),make=(n,role,rows)=>{
+   const x=add(n,group,3,'手动')
+   Object.assign(db[x],{demoRole:role,s:rows})
+   uPrepare(x);um(x);return x
+  }
+  sub=make('安全归档','sub',[agentRow(2,'目标文件夹'),agentRow(3,'重名时先询问'),agentRow(4,'保留原文件')])
+  i=make('整理下载文件','main',[agentRow(0,'全部文件'),agentRow(1,'识别分类 · OCR 优先'),treeStep(16,'安全归档',0,0,{target:sub}),agentRow(5,'检查归档位置'),agentRow(6,'统计处理结果')])
+  db[i].demoChild=sub
+ }
+ restoreDemo();go(i,true);cur().v=0;setContext(true);focusLine(1)
+ di.pinned=true;diOpen(true)
+ if(start){if(!activeRuns[i])begin(i,false);di.pick=i;diOpen(true)}
+}
+function agentConfig(i){
+ let root=db[i],sub=db[root.demoChild]
+ const opt=(d,n)=>d?.s.find(x=>x[2].decision===n)?.[2]||{}
+ return {pdf:!!opt(root,0).pdf,ocr:!opt(root,1).offline,auto:!!opt(sub||root,3).auto}
+}
+function agentProps(j){
+ let [,v,m]=S()[j],n=m.decision
+ const select=(label,key,a,b)=>'<label>'+label+'<select onchange="agentOption('+j+',\''+key+'\',this)">'+[a,b].map((s,i)=>'<option '+(+!!m[key]===i?'selected':'')+'>'+s+'</option>').join('')+'</select></label>'
+ let fields=[
+  select('处理范围','pdf','全部文件','只处理 PDF'),
+  select('分类策略','offline','识别分类 · OCR 优先','仅按文件名分类')+propLine('可用能力','读取正文、文件名分类、OCR')+propLine('无可靠依据','转入待复核'),
+  propLine('已有文件','合同 / 采购合同.pdf'),
+  select('冲突策略','auto','重名时先询问','自动保留两份'),
+  propLine('写入规则','仅移动模拟文件，不覆盖原文件'),
+  propLine('核对内容','文件名与目标目录'),
+  propLine('输出','已归档、跳过、待复核')
+ ][n]
+ return '<section class="pp"><div class="flex propName">'+I(si[-2-n])+'<b class="grow">'+demoKinds[n]+'</b><small>第 '+(j+1)+' 步</small></div>'+fields+'<small>仅模拟执行 · 使用本地规则，不连接模型</small>'+btn('试运行','run(id)','play','pri')+'</section>'
+}
+function agentOption(j,key,el){
+ snap();meta(j)[key]=!!el.selectedIndex;S()[j][1]=el.value;svTouch(id);render()
+}
+function agentPlan(i){
+ let d=db[i],sub=db[d.demoChild],rows=[]
+ const cfg=agentConfig(i)
+ const files=['sub','archive'].includes(d.demoRole)?[1]:cfg.pdf?[1]:[0,1,2,3]
+ function append(x,f,child){
+  let [k,v,m]=x
+  if(m.off)return
+  const n=m.decision
+  let trace={path:child?'安全归档 › '+m.label:d.n,result:'等待执行',vars:{},gap:0}
+  if(child)Object.assign(trace,{child:true,from:d.demoChild,childUid:m.uid,childValue:v,childKind:-2-n})
+  rows.push([n==null?k:-2-n,v,{...m,uid:child?.[2].uid??m.uid,trace,file:f}])
+ }
+ for(let f of files)for(let x of d.s){
+  if(x[2].off||x[2].decision===6)continue
+  if(x[0]===16&&sub&&x[2].target===d.demoChild){
+   append(x,f)
+   for(let z of sub.s)append(z,f,x)
+  }else append(x,f)
+ }
+ for(let x of d.s)if(x[2].decision===6)append(x,-1)
+ return rows
+}
+function agentVisit(r){
+ let a=r.agent,[k,v,m]=r.s[r.at],f=m.file,t=m.trace,n=m.decision,name=demoFiles[f],dest=a.dest[f]
+ let result
+ if(n===0)result='选中 '+name
+ else if(n===1){
+  dest=(a.ocr?['财务','合同','会议','合同']:['财务','合同','会议','待复核'])[f]
+  a.dest[f]=dest
+  result=(f===2?'读取正文':a.ocr?'OCR 识别':f===3?'无法识别':'文件名分类')+' → '+dest
+ }else if(n===2)result=f===1?'发现同名合同':'没有重名文件'
+ else if(n===3){
+  if(f===1&&!a.auto&&!a.choice){
+   a.wait=true;r.pause=true;result='采购合同.pdf 已存在'
+  }else result=f===1?(a.choice==='skip'?'跳过本文件':'保留两份 · 自动改名'):'无需改名'
+ }else if(n===4){
+  if(f===1&&a.choice==='skip')result='已跳过，保留在下载目录'
+  else if(dest){a.done[f]=dest;result=dest+' / '+(f===1?'采购合同 (2).pdf':name)}
+  else result='未分类，保留在下载目录'
+ }else if(n===5)result=a.done[f]?'已核对 · '+a.done[f]+' / '+(f===1?'采购合同 (2).pdf':name):'未移动'
+ else if(n===6)result='共移动 '+Object.keys(a.done).length+' 份，待复核 '+Object.values(a.done).filter(x=>x==='待复核').length+' 份'
+ else result=k===16?'进入安全归档 · '+name:'示例外指令未模拟'
+ t.result=result
+ t.vars={'当前文件':name||'已结束','目标目录':dest||'—','OCR':a.ocr?'可用':'离线','已移动':Object.keys(a.done).length,'处理范围':a.pdf?'仅 PDF':'全部文件'}
+ if(a.event){t.path+=' · '+a.event;a.event=''}
+}
+function agentControl(i,cmd){
+ const r=activeRuns[i],a=r?.agent
+ if(!a)return
+ const m=r.s[r.at][2],f=m.file
+ if(cmd==='ocr'){
+  a.ocr=!a.ocr;a.event=a.ocr?'恢复 OCR':'OCR 离线'
+  m.trace.vars.OCR=a.ocr?'可用':'离线';if(m.decision===1)agentVisit(r)
+ }else if(cmd==='pdf'){
+  a.pdf=true;a.event='改为只处理 PDF';m.trace.vars.处理范围='仅 PDF'
+  r.s=r.s.filter((x,j)=>j<=r.at||[-1,1].includes(x[2].file))
+  if(f!==1&&f!==-1)m.trace.result+=' · 取消后续非 PDF 步骤'
+  dbStamp(r.s)
+ }else if(cmd==='take'){
+  r.pause=true;a.manual=true
+ }else if(cmd==='resume'){a.manual=false;r.pause=false}
+ else if(a.wait){
+  a.choice=cmd;a.wait=false;agentVisit(r);r.pause=!!a.manual
+ }
+ r.tick=0;um(i).dbSeek=-1;render();island()
+}
+function agentChoices(i){
+ return btn('保留两份',`agentControl(${i},'both')`,'copy','pri')+btn('跳过',`agentControl(${i},'skip')`,'next','bare')
+}
+function agentButtons(i){
+ const a=activeRuns[i]?.agent
+ if(!a)return ''
+ const b=(label,key,icon)=>btn(label,`agentControl(${i},'${key}')`,icon,'bare')
+ const controls=a.wait?agentChoices(i):
+  (a.manual?b('交还助手','resume','play'):b('接管','take','pause'))+
+  (a.pdf||['sub','archive'].includes(db[i].demoRole)?'':b('仅 PDF','pdf','folder'))+b(a.ocr?'停用 OCR':'恢复 OCR','ocr','find')
+ return '<div class="agentActions">'+controls+'</div>'
+}
+let agentHint=''
+function agentIsland(){
+ if(!diIds().length&&!cur()?.demoRole)return ''
+ const i=di.pick,live=activeRuns[i]?.agent
+ if(!live&&diIds().length)return ''
+ return (live?agentButtons(i):'')+
+  `<form class="agentGoal" aria-label="实时助手" onsubmit="event.preventDefault();agentGoal(this.elements.goal)">
+   <div class="agentComposer">
+    <label for="agentGoalText">${live?'指令':'目标'}</label>
+    <input id="agentGoalText" name="goal" autocomplete="off" aria-describedby="agentHint" value="${live?'':'整理下载文件'}" placeholder="${live?'例如，只处理 PDF':'输入整理目标'}" onfocus="di.pinned=true" oninput="if(agentHint){agentHint='';island()}" onkeydown="if(event.key!=='Escape')event.stopPropagation()">
+    <button type="submit">${live?I('send')+'发送':I('play')+'运行'}</button>
+   </div><div id="agentHint" class="agentHint" role="status">${agentHint}</div></form>`
+}
+function agentGoal(input){
+ const text=input.value.trim(),i=di.pick,r=activeRuns[i]
+ function hint(message){
+  agentHint=message
+  input.focus()
+  island()
+ }
+ if(!text)return hint(r?.agent?'请输入指令，例如「只处理 PDF」。':'请输入目标，例如「整理下载文件」。')
+ agentHint=''
+ if(r?.agent){
+  const send=fn=>{input.value='';fn()}
+  if(/停止|取消/.test(text))return send(()=>diStop(i))
+  if(/暂停|接管/.test(text))return send(()=>agentControl(i,'take'))
+  if(/继续|恢复运行/.test(text)&&!r.agent.wait)return send(()=>agentControl(i,'resume'))
+  if(r.agent.wait&&/跳过|保留/.test(text))return send(()=>agentControl(i,text.includes('跳过')?'skip':'both'))
+  if(/pdf/i.test(text))return send(()=>agentControl(i,'pdf'))
+  if(/ocr/i.test(text)){
+   input.value=''
+   if(r.agent.ocr!==!/关闭|停用|禁用|不用/.test(text))agentControl(i,'ocr')
+   return
+  }
+  return hint(r.agent.wait?'请选择「保留两份」或「跳过」。':'试试「只处理 PDF」「停用 OCR」或「暂停」。')
+ }
+ if(!/整理|下载|归档|pdf/i.test(text))return hint('本示例支持「整理下载文件」或「只处理 PDF」。')
+ openAgentDemo(true)
+ if(/pdf/i.test(text)&&activeRuns[id]?.agent){
+  const run=activeRuns[id];run.s=run.s.filter(x=>[-1,1].includes(x[2].file));run.agent.pdf=true
+  dbStamp(run.s);agentVisit(run);render();island()
+ }
+}
+function agentSide(r){
+ let a=r.agent
+ if(!a||um().dbSeek!==-1)return ''
+ const files=demoFiles.map((f,j)=>{
+  const skip=((a.pdf||['sub','archive'].includes(db[r.owner].demoRole))&&j!==1)||(j===1&&a.choice==='skip')
+  const cls=a.done[j]?'green':skip?'muted':r.s[r.at][2].file===j?'amber':''
+  return `<div class="dbKV flex spread"><span class="clip">${f}</span><span class="${cls}">${a.done[j]||(skip?'已跳过':r.s[r.at][2].file===j?(a.wait?'待确认':'处理中'):'待处理')}</span></div>`
+ }).join('')
+ return '<div class="dbSub" role="status">'+(a.wait?'保留原件并为新文件改名？':a.manual?'已接管 · 可单步操作':'实时助手')+'</div>'+agentButtons(r.owner)+
+  '<div class="dbSub flex spread">文件去向<small>已移动 '+Object.keys(a.done).length+' 份</small></div>'+files
+}
+
+if(variant==='A'&&location.hash==='#agent')openAgentDemo()
+if(variant==='A'&&['#rabbit-eye','#skydive'].includes(location.hash)){createNew(false);openRabbitEye()}
 </script></html>

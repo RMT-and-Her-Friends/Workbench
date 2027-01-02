@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "build:ui": "cargo build --locked --bin workbench-windows",
+    "start:ui": "npm start",
     "build": "tsc --noEmit && vite build",
     "start": "npm run build && cargo run --locked"
   },

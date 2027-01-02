@@ -12,29 +12,36 @@ fn legacy(root: &Path) {
 }
 
 #[test]
-#[ignore = "使用独立应用标识验证 Windows 默认数据目录"]
 fn default_directory_upgrade() {
-    use tauri::Manager;
-    let id = format!("com.rmtfriends.probe.{}", Uuid::new_v4());
-    let mut ctx = tauri::generate_context!();
-    ctx.config_mut().identifier = id.clone();
-    ctx.config_mut().app.windows.clear();
-    let app = tauri::Builder::default().any_thread().build(ctx).unwrap();
-    let dir = app.path().app_local_data_dir().unwrap();
-    let expected = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join(&id);
-    assert_eq!(dir, expected);
-    assert!(!dir.try_exists().unwrap());
-    legacy(&dir);
-    let db = crate::open_library(&app).unwrap();
+    let home = temp();
+    let local = home.join("AppData/Local");
+    let old = local.join("com.rmtfriends.workbench.desktop");
+    legacy(&old);
+    fs::create_dir_all(old.join("resources")).unwrap();
+    fs::write(old.join("resources/a.png"), b"sample").unwrap();
+    let original = fs::read(old.join("library.sqlite3")).unwrap();
+    let lock = fs::File::open(old.join("library.lock")).unwrap();
+    lock.try_lock().unwrap();
+    assert!(crate::data_home::default_root(&home, &local).is_err());
+    drop(lock);
+    let dir = crate::data_home::default_root(&home, &local).unwrap();
+    assert_eq!(dir, home.join(".rmt"));
+    assert_eq!(fs::read(dir.join("resources/a.png")).unwrap(), b"sample");
+    let db = Library::open(&dir).unwrap();
     let mut doc = db.load().unwrap().document;
     doc["workspace"]["right"] = json!(false);
     db.save(7, &doc).unwrap();
     drop(db);
-    let restored = crate::open_library(&app).unwrap().load().unwrap();
+    let path = crate::data_home::default_root(&home, &local).unwrap();
+    let restored = Library::open(&path).unwrap().load().unwrap();
     assert_eq!(restored.document, doc);
     assert_eq!(restored.revision, 8);
-    assert_eq!(fs::read_dir(dir.join("recovery")).unwrap().count(), 1);
-    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(
+        fs::read_dir(dir.join("backups/recovery")).unwrap().count(),
+        1
+    );
+    assert_eq!(fs::read(old.join("library.sqlite3")).unwrap(), original);
+    fs::remove_dir_all(home).unwrap();
 }
 
 #[test]

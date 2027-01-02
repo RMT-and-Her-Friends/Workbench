@@ -1,8 +1,24 @@
-# 若梦兔桌面工作台
+# 若梦兔工作台
 
-本目录独立构建新版 Windows 应用。进度按[首期计划](../docs/首期桌面自动化开发计划.md)记录。[分项验收记录](验收记录.md)区分实测结果和未覆盖项。当前为开发验证版，仅用于可还原的测试窗口。
+本目录独立构建 Windows 工作台。进度按[首期计划](../docs/首期桌面自动化开发计划.md)记录。[分项验收记录](验收记录.md)区分实测结果和未覆盖项。
 
-在宏编辑器打开「变量」，修改变量名后移开焦点，引用会同步更新。一次撤销或重做同时还原变量和引用。删除仍被引用的变量时，可选择同类型变量替换引用。
+## 启动工作台
+
+在 `desktop` 运行 `npm start`，默认启动 `target/debug/workbench-windows.exe`。原有引擎验证入口为 `rmt-desktop.exe`，用于独立验证尚未接入工作台的功能。
+
+主窗口和灵动岛分别使用 [工作台入口](layout/index.html) 和 [灵动岛入口](layout/island.html)。构建时从[原型 A](../docs/prototype/index.html?variant=A)提取样式、视图和模拟交互，去掉模拟桌面和窗口控制。工作台维护模拟任务，独立置顶的灵动岛通过窗口间消息显示状态并转发操作。
+
+默认数据目录为 `%USERPROFILE%\.rmt`。首次启动时，如果新库不存在，工作台会从 `%LOCALAPPDATA%\com.rmtfriends.workbench.desktop` 复制并校验旧库及资源，保留旧文件。迁移后两个目录不会同步。每个库同时只允许一个写入实例。
+
+- `library.sqlite3` 保存工作区、自动化内容、库级设置和运行记录。`resources` 存放图片。
+- `config.json` 保存导航显示偏好和编辑器行号设置。`logs` 存放工作台日志，`backups/recovery` 存放数据库升级前的副本。
+- `plugins` 存放用户安装的指令插件，`plugins/conditions` 和 `plugins/strategies` 分别存放条件与策略扩展。引擎仍会识别程序随附的插件。
+
+使用 `--portable <目录>` 可单独指定数据目录，不自动迁移默认库。空库从工作区欢迎页开始，点击「体验示例」显示临时数据。
+
+当前接入文件夹和空白宏的新建、重命名、回收站与恢复，以及工作区标签、置顶和侧栏状态。混合宏按顺序读写顶层指令，支持复制、移动、删除、撤销、重做和自动保存。固定毫秒等待可编辑参数。其余指令参数只读，流程块整体保留，缺失插件也能保留原指令和配置。新增尚未接入的指令会暂停该宏的指令保存，撤销后恢复。模板和运行尚未接入引擎，不启动输入监听。
+
+最小化会把工作台收至系统托盘。左键单击托盘图标可恢复，右键可退出。也可在灵动岛中点击「定位」或打开设置返回工作台。
 
 ## 构建与运行
 
@@ -14,12 +30,12 @@ npm run build
 cargo test --locked
 node --test tests/editor.test.mjs
 cargo build --locked
-./target/debug/rmt-desktop.exe --portable ./target/trial
+./target/debug/workbench-windows.exe --portable ./target/trial
 ```
 
-省略便携参数时使用应用本地数据目录。便携参数指向自动化库，WebView2 自身的缓存由框架管理。每个库同时允许一个写入进程。无法打开时保留错误，不启用空库替代。
+WebView2 自身的缓存由框架管理。无法打开数据库时保留错误，不启用空库替代。
 
-首次打开版本 1 或 2 的数据库时，先在库内的 `recovery` 目录生成并校验以旧版本号命名的副本，再事务升级到版本 3。升级前副本继续引用同库的 `resources`，跨机迁移请使用完整备份。未完成的 `.partial` 文件不能用于恢复。已有空文件、数据库损坏、版本过新或无法生成副本时停止打开。
+首次打开版本 1 或 2 的数据库时，先生成并校验以旧版本号命名的副本，再事务升级到版本 3。便携库沿用 `recovery` 目录。升级前副本继续引用同库的 `resources`，跨机迁移请使用完整备份。未完成的 `.partial` 文件不能用于恢复。已有空文件、数据库损坏、版本过新或无法生成副本时停止打开。
 
 保存回执丢失时，界面用相同操作标识重试一次。普通方案导出前检查所选宏和调用依赖，遇到执行计划错误时提示修正或改用完整备份。
 
@@ -36,6 +52,19 @@ cargo build --locked
 独立环境复测可在仓库根目录执行 `pwsh -NoProfile -File desktop/tests/sandbox.ps1`。需要已构建的调试版、Python 3.11 以上（SQLite 支持 deserialize）、Pillow 和 Windows Sandbox CLI。已有沙盒运行时脚本会退出。脚本先在宿主机临时库导出方案，再新建断网沙盒，只读映射测试程序、方案和脚本。仅在沙盒内对测试窗口模拟点击和 F6。结果保存在 `desktop/target/sandbox-*/out`，结束时关闭此次沙盒。
 
 Windows 需已安装 WebView2。系统登记版本与实际文件不符时，工作台可在本进程使用系统安装目录下可用的数字版本，保留显式指定的运行时目录。不会联网安装或修改系统配置。
+
+### 布局 A 工作区回归
+
+在仓库根目录运行。需要 Windows、WebView2 和安装了 `websocket-client` 的 Python 3 环境。每个用例使用独立的 `--portable` 数据目录，保存在 `desktop/target/layout-test-*`。测试检查等待指令与编辑历史、键盘、鼠标、关闭前自动保存、重启恢复及混合宏数据保留。
+
+```powershell
+cargo build --locked --manifest-path desktop/Cargo.toml --bin workbench-windows
+python -I -B -X utf8 desktop/tests/test_workspace.py
+```
+
+在测试命令后加 `WorkspaceTests.test_mouse` 可单独运行鼠标用例。加 `--prototype` 则使用 Edge 检查原型交互，不验证持久化。
+
+### 其他桌面测试
 
 从仓库根目录执行。桌面测试会短暂打开自建窗口。Python 测试需要 Python 3、Pillow、Arial、Windows OCR 语言包和 PowerShell 7，经独立测试库加载示例宏，不修改默认库。
 

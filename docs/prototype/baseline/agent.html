@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>若梦兔 · 实时桌面助手原型</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#9dc6db;color:#20263a;font:14px/1.5 "Segoe UI","Microsoft YaHei UI",sans-serif;--violet:#6053d7;--muted:#70778e;--edge:#e7e9f2}button,input,select{font:inherit;color:inherit}button,select{cursor:pointer;border:1px solid var(--edge);background:white;border-radius:9px;padding:7px 11px}button:hover:not(:disabled){background:#efedff;color:#5844be}button:disabled{opacity:.4;cursor:default}button:focus-visible,input:focus-visible{outline:2px solid #877af7}svg{display:block}#sky{width:100%;height:100%;position:fixed;inset:0;z-index:-1}.row,button{display:flex;align-items:center;gap:8px}.spread{justify-content:space-between}.push{margin-left:auto}.i{width:18px;height:18px;flex:none}small,.sub{font-size:12px;color:var(--muted)}.bare{background:transparent;border-color:transparent}.primary{background:var(--violet);border-color:transparent;color:white;font-weight:600}#island{background:#171827;color:white;border-radius:24px;margin:16px auto 0;width:min(670px,93vw);box-shadow:0 12px 35px #27305b33;padding:13px 16px;position:relative;z-index:5}#island button{white-space:nowrap}#island .bare{color:#dddff0}#island .bare:hover{color:white;background:#3a3a50}.ball{background:radial-gradient(circle at 69% 70%,#f6c6fa,transparent 38%),radial-gradient(circle at 24% 29%,#82ecf7,#7264ed 58%,#433a9e);border-radius:50%;height:32px;width:32px;box-shadow:0 0 18px #9286ed55;flex:none}.live .ball{animation:breathe 1.2s infinite alternate}@keyframes breathe{to{box-shadow:0 0 22px #b0a3fa;transform:scale(.9)}}#headline{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;min-width:0}#island small{color:#b7bbd0}form{display:flex;gap:7px;margin-top:10px;background:#2b2d41;padding:5px;border-radius:13px}form input{flex:1;min-width:0;background:none;border:none;padding:0 10px;color:white;outline:none}input::placeholder{color:#a9adc4}#send{background:#ab9afa;color:#19172b;border:0}#send:hover{background:#d2c9ff}#island .danger{color:#ffa69e}#shortcuts{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}#shortcuts button{border:1px solid #494a60;border-radius:20px;padding:4px 11px;color:#dedff4;background:#252639;font-size:12px}#shortcuts button:hover{background:#44435d}
+main{display:grid;grid-template-columns:minmax(0,1fr) 325px;gap:22px;max-width:1320px;margin:28px auto 80px;padding:0 3vw;align-items:start}
+.window{background:#fff;border:1px solid #ffffffc9;box-shadow:0 18px 50px #15284829,0 2px 7px #21345314;border-radius:16px;overflow:hidden}.title{padding:13px 17px;background:#f6f7fb;border-bottom:1px solid var(--edge);font-weight:600}.title svg{color:#6053d7}.tools{padding:11px 17px;border-bottom:1px solid var(--edge);gap:13px}.path{color:#696e83;background:#f4f5fa;padding:7px 12px;border-radius:7px;flex:1;font-size:13px}.path b{color:#272c45}.pane{display:grid;grid-template-columns:150px 1fr;min-height:338px}aside{background:#f8f9fc;padding:18px 10px;border-right:1px solid var(--edge)}aside button{width:100%;border-color:transparent;background:none;padding:9px;border-radius:7px;margin-bottom:3px;font-size:13px}aside button.active,.chosen{background:#e9e7ff;color:#5141c1}aside h4{color:#82889b;font-size:12px;font-weight:500;margin:23px 10px 7px}.folder{width:20px;height:15px;background:linear-gradient(145deg,#ffdb77,#f4b646);border-radius:3px;position:relative;flex:none}.folder:before{content:'';position:absolute;top:-3px;width:10px;left:0;height:5px;background:#ffd368;border-radius:3px}.work{min-width:0;padding:19px 18px;position:relative}h2,h3,h4,p{margin:0}h2{font-size:19px}h3{font-size:15px}.files{display:grid;grid-template-columns:repeat(auto-fit,minmax(106px,1fr));gap:10px;margin-top:15px}.file{padding:14px 4px 9px;flex-direction:column;gap:7px;font-size:13px;border-color:transparent;min-width:0;max-width:162px;overflow-wrap:anywhere}.file.sel{border-color:#ada6f7;background:#efeeff}.paper{height:86px;width:65px;border:1px solid #dfe2eb;background:white;box-shadow:1px 3px 6px #22395e12;border-radius:4px;display:block;position:relative;padding:12px 8px;color:var(--tone)}.paper b{font-size:10px;display:block;border-bottom:2px solid currentColor;padding-bottom:4px}.paper:after{content:'';display:block;height:23px;margin-top:7px;background:repeating-linear-gradient(#d8dce6 0 2px,transparent 2px 6px)}.paper i{font:700 10px/18px Segoe UI;background:var(--tone);color:white;position:absolute;bottom:4px;left:-5px;padding:0 6px;border-radius:4px}.file small{font-size:11px}.info{padding:11px 17px;border-top:1px solid var(--edge);color:#687188;font-size:12px}.panel{padding:16px 17px;min-height:365px;background:#fffffffa}.tabs{display:flex;gap:4px;padding:4px;background:#f1f2f7;border-radius:10px;margin:14px 0}.tabs button{flex:1;justify-content:center;background:none;border:none;font-size:13px;padding:6px}.tabs .active{background:white;box-shadow:0 2px 5px #1e24441a;font-weight:600;color:#574bc5}.block{color:#686f85;font-size:12px;margin:15px 0 9px}.node{border:1px solid #e6e7f0;border-radius:9px;padding:10px;margin-bottom:9px;position:relative;font-size:13px}.node:last-child{background:#f2f0ff;border-color:#b1a8f5}.node:not(:first-child):before{content:'↳';position:absolute;left:-16px;color:#9499ad}.tag{display:inline-block;color:#326a93;background:#e2f1ff;font-size:11px;border-radius:5px;padding:2px 5px;margin-right:7px}.dyn{color:#6646c8;background:#eae3ff}.msg{background:#f5f7fb;padding:12px;border-radius:9px;line-height:1.7;font-size:13px;overflow-wrap:anywhere}.msg strong{display:block;margin-bottom:3px;color:#5146a3}label{display:flex;align-items:center;gap:7px;margin:12px 0}label small{margin-left:auto}input[type=checkbox]{accent-color:var(--violet);width:16px;height:16px}.wide{width:100%;justify-content:center}#records{max-height:330px;overflow:auto}.entry{padding:9px 0;border-top:1px solid var(--edge);font-size:13px}.entry small{display:block}.meter{height:4px;background:#e8e9f3;border-radius:7px;margin:12px 0}.meter div{background:#6759db;height:100%;border-radius:6px;transition:width .3s}#cursor{position:fixed;left:45%;top:53%;z-index:4;pointer-events:none;transition:left .54s ease,top .54s ease;filter:drop-shadow(0 3px 5px #2c1e5744)}#cursor span{background:#6053d7;color:white;font-size:12px;padding:4px 9px;border-radius:8px;margin-left:17px;display:block;max-width:160px}.pop{position:absolute;left:50%;top:49%;transform:translate(-50%,-50%);background:white;box-shadow:0 14px 42px #29315838;padding:20px;border-radius:14px;width:min(350px,95%);border:1px solid var(--edge);z-index:3}.pop p{margin:10px 0 16px}.pop .row{flex-wrap:wrap}.empty{grid-column:1/-1;text-align:center;padding:50px 0;color:#686e88}footer{position:fixed;left:0;bottom:0;width:100%;padding:9px 3vw;background:#f7f9ffed;backdrop-filter:blur(16px);z-index:6;font-size:13px}footer button,footer select{padding:5px 9px;font-size:13px}footer .dot{background:#39ae92;border-radius:50%;width:7px;height:7px}#hint{color:#444d66}#drawer{display:none}
+@media(max-width:1020px){main{grid-template-columns:minmax(0,1fr) 285px;gap:12px;padding:0 14px}.pane{grid-template-columns:116px 1fr}aside{padding:14px 4px}.work{padding:12px}#hint{display:none}.files{grid-template-columns:repeat(auto-fit,minmax(95px,1fr))}}
+@media(max-width:790px){main{grid-template-columns:1fr;margin-top:14px}.panel{min-height:0}#island{margin-top:9px}.compact{display:none}footer{padding:7px;gap:3px}#cursor{display:none}.pane{grid-template-columns:108px 1fr}#shortcuts{gap:3px}.file{font-size:12px}#island button{padding:6px 8px}.path{font-size:12px}.tools{padding:8px}.files{gap:4px;grid-template-columns:repeat(auto-fit,minmax(85px,1fr))}}
+</style>
+<svg id="sky" viewBox="0 0 1500 930" preserveAspectRatio="xMidYMid slice"><defs><linearGradient id="air" x2="0" y2="1"><stop stop-color="#9dbdec"/><stop offset=".48" stop-color="#f8d9bd"/><stop offset="1" stop-color="#a1d4c8"/></linearGradient><linearGradient id="hill" x2=".7" y2="1"><stop stop-color="#347990"/><stop offset="1" stop-color="#123e60"/></linearGradient></defs><rect width="1500" height="930" fill="url(#air)"/><circle cx="246" cy="328" r="103" fill="#fff4d4"/><path fill="#8bafd0" d="M0 450Q210 398 520 470T970 420T1500 350V930H0Z"/><path fill="#5499ae" d="M0 421Q350 485 630 690L1500 455V930H0Z"/><path fill="#9ed3db" d="M0 599H1500V930H0Z"/><path fill="#d1eae1" d="M0 650Q440 688 1210 640Q820 703 440 683T0 700Z"/><path fill="#438696" d="M1500 432Q1260 512 1174 600T695 792L1500 842Z"/><path fill="url(#hill)" d="M0 580Q254 612 483 767T1186 930H0Z"/><path fill="#285b75" d="M1500 592Q1375 610 1206 737T500 930H1500Z"/><path fill="#183955" d="M1500 716Q1300 855 833 930H1500Z"/></svg>
+<div id="island">
+<div class="row"><div class="ball"></div><div style="min-width:0"><b id="headline">若梦兔 · 实时助手</b><br><small id="detail">试试下方目标，运行中也可以改口</small></div><button id="pause" class="bare push">暂停</button><button id="stop" class="bare danger">停止</button></div>
+<form id="ask"><input id="request" aria-label="目标或中途指令" value="整理下载文件，遇到重名先问我" autocomplete="off"><button id="send">开始执行 ↗</button></form>
+<div id="shortcuts"></div></div>
+<main>
+<div class="window"><div class="title row"><span class="folder"></span>文件资源管理器 <small class="push">模拟桌面</small><span style="color:#9da3b9">　─　 □　 ×</span></div>
+<div class="tools row"><button class="bare" id="home" title="返回下载">←</button><div class="path">此电脑　›　<b id="dir"></b></div><button id="take">我来接管</button></div>
+<div class="pane"><aside id="side"></aside><div class="work"><div class="row spread"><h2 id="folder"></h2><small id="qty"></small></div><div class="files" id="files"></div><div id="popup"></div></div></div>
+<div class="row info"><span id="status"></span><span class="push">仅模拟文件操作</span></div></div>
+<div class="window panel"><div class="row spread"><h3>若梦兔工作台</h3><small id="progress"></small></div><div class="meter"><div id="bar"></div></div><div class="tabs" id="tabs"><button>执行中</button><button>编排</button><button>记录</button></div><div id="panel"></div></div>
+</main>
+<div id="cursor" hidden><svg width="27" height="32" viewBox="0 0 27 32"><path fill="#5944dd" stroke="white" stroke-width="2" d="M2 2L24 17L14 19L9 29Z"/></svg><span>若梦兔</span></div>
+<footer class="row"><button id="exit">‹ 工作台</button><span class="dot"></span><span class="compact">模拟运行</span><span id="hint">· 点击文件即可接管，Esc 急停</span><select class="push" id="speed" aria-label="速度"><option value="2100">慢速</option><option value="1320" selected>常速</option><option value="720">快速</option></select><button id="fault">让 OCR 离线</button><button id="reset">重置</button></footer>
+<script>
+const $=id=>document.getElementById(id)
+const dirs=['下载','财务','合同','会议','待复核']
+const presets=['差旅发票.jpg','采购合同.pdf','项目纪要.txt','扫描件.jpg']
+const labels=['发票','合同','会议','合同']
+const colors=['#db7841','#df5366','#4980d0','#24987d']
+const cfg={dynamic:true,ocr:true,macro:true,ask:true}
+let files,dir,phase,focus,stage,scope,timer,tab,historyList,notice,path,goal,done,conflict
+const pending=()=>files.filter(f=>f.dir===0&&!f.skip&&(!scope||f.kind==='PDF'))
+function log(a,b){notice=[a,b];historyList.unshift([a,b]);if(tab===2)panel()}
+function init(){
+ clearTimeout(timer);Object.assign(cfg,{dynamic:true,ocr:true,macro:true,ask:true})
+ files=presets.map((name,i)=>({i,name,kind:name.split('.')[1].toUpperCase(),dir:0}))
+ files.push({...files[1],dir:2,i:4})
+ phase='就绪';dir=0;stage=0;scope=false;focus=null;tab=0;historyList=[];conflict=false;goal='整理下载文件';path=[];done=0
+ $('request').value='整理下载文件，遇到重名先问我'
+ log('等待目标','已有一份采购合同。开始后可让 OCR 离线，或临时改为只整理 PDF。')
+ draw()
+}
+function schedule(){
+ clearTimeout(timer)
+ if(phase==='运行中')timer=setTimeout(advance,+$('speed').value)
+}
+function aim(selector,text){
+ const el=document.querySelector(selector)
+ if(!el||phase!=='运行中')return
+ const box=el.getBoundingClientRect()
+ const p=$('cursor');p.hidden=false;p.style.left=box.left+box.width*.56+'px';p.style.top=box.top+box.height*.53+'px';p.lastChild.textContent=text
+}
+function halt(next){
+ clearTimeout(timer);phase=next
+ if(next==='已停止'){focus=null;stage=0;path=[];conflict=false}
+ log(next,next==='人工接管'?'已暂停自动操作。选中文件，手动指定文件夹，或交还控制。':next==='已暂停'?'保留当前位置。继续时将重新核对文件。':'后续操作已取消，已移动的文件保留。')
+ draw()
+}
+function run(){
+ clearTimeout(timer);phase='运行中';dir=0;stage=0;conflict=false;focus=null;tab=0;advance()
+}
+function classify(f){
+ if(f.kind==='TXT')return [3,'读取正文']
+ if(cfg.ocr)return [f.i===0?1:2,'OCR 识别']
+ return [f.i===0?1:f.i===1?2:4,f.i===3?'无法判断，转人工复核':'根据文件名分类']
+}
+function advance(){
+ if(phase!=='运行中')return
+ const root=[goal,cfg.dynamic]
+ if(stage===0){
+  const list=pending()
+  if(!list.length){
+   phase='已完成';path=[];focus=null
+   log('本次目标已完成','已移动 '+done+' 份，下载中剩余 '+files.filter(f=>!f.dir).length+' 份。点击左侧文件夹查看结果。');draw();return
+  }
+  dir=0;focus=(cfg.dynamic&&list.find(f=>f.kind==='TXT'))||list[0]
+  path=[root,['单份文件处理',false]]
+  log('选中 '+focus.name,cfg.dynamic?'根据当前目标优先处理能直接读取的文件。':'按下载列表从上到下处理。')
+  stage=1;draw();aim('#file'+focus.i,'选择文件')
+ }else if(stage===1){
+  const [to,source]=classify(focus)
+  focus.to=to;path=[root,['单份文件处理',false],['选择分类方式',true]]
+  log(source,focus.name+' → '+dirs[to]+'。'+(!cfg.ocr&&focus.kind!=='TXT'?'OCR 不可用，已重新选择。':''))
+  stage=2;draw();aim('#file'+focus.i,source)
+ }else if(stage===2){
+  path=[root,['单份文件处理',false],[cfg.macro?'调用宏 · 安全归档':'直接移动文件',false]]
+  log(cfg.macro?'调用安全归档宏':'直接移动文件',focus.name+' → '+dirs[focus.to]+'，写入前检查同名文件。')
+  stage=3;draw();aim('#dir'+focus.to,dirs[focus.to])
+ }else if(stage===3){
+  if(files.some(f=>f.dir===focus.to&&f.name===focus.name)){
+   path.push(['解决同名冲突',true])
+   if(cfg.ask){
+    phase='等待确认';conflict=true;log('发现同名文件','原文件不会被覆盖。请选择保留两份或跳过本次移动。');draw();return
+   }
+   log('动态选择保留两份','按当前设置为新文件添加序号，保留原文件。')
+   stage=4;draw();aim('#dir'+focus.to,'自动改名')
+  }else move(focus.to)
+ }else if(stage===4)move(focus.to)
+ else if(stage===5){
+  path=[root];log('返回上层任务','已核对 '+focus.name+' 位于「'+dirs[focus.dir]+'」。重新观察下载目录。')
+  focus=null;stage=0;draw()
+ }
+ schedule()
+}
+function move(to,manual=false){
+ if(!focus||focus.dir!==0)return
+ const base=focus.name
+ let n=2
+ while(files.some(f=>f.dir===to&&f.name===focus.name))focus.name=base.replace('.', ' ('+(n++)+').')
+ focus.dir=to;done++;conflict=false
+ log(manual?'已手动归档':'移动完成',focus.name+' → '+dirs[to])
+ if(manual){focus=null;stage=0;path=[]}
+ else {stage=5;phase='运行中';path=path.slice(0,3)}
+ draw();if(!manual){aim('#dir'+to,'已放入');schedule()}
+}
+function command(t){
+ t=t.trim()
+ if(!t)return
+ $('request').value=''
+ if(/停止|取消任务/.test(t))return halt('已停止')
+ if(/接管|我来/.test(t))return take()
+ if(/暂停|等一等|等等/.test(t))return halt('已暂停')
+ if(/继续|恢复/.test(t))return resume()
+ if(!/整理|归档|全部|所有|pdf|下载|只要|重名|保留两份/i.test(t)){
+  if(phase==='运行中')halt('已暂停')
+  log('暂未识别这条指令','支持「整理下载文件」「只处理 PDF」「全部整理」「自动保留两份」「暂停」「停止」。');draw();return
+ }
+ if(/pdf/i.test(t))scope=true
+ else if(/全部|所有|下载/.test(t))scope=false
+ if(/保留两份|自动改名/.test(t))cfg.ask=false
+ if(/问我|先确认/.test(t))cfg.ask=true
+ files.forEach(f=>delete f.skip);goal=scope?'只整理 PDF':'整理下载文件'
+ log('收到目标',t+'。重新检查剩余文件，保留已完成结果。')
+ run()
+}
+function take(){
+ if(phase==='人工接管')return resume()
+ if(focus?.dir)focus=null
+ conflict=false;halt('人工接管')
+}
+function resume(){if(phase!=='等待确认')run()}
+function browse(d){
+ if(phase==='运行中'||phase==='等待确认')take()
+ dir=d;focus=null;draw()
+}
+function select(i){
+ if(phase!=='人工接管')take()
+ focus=files[i];log('人工接管',focus.dir?'这是已归档文件。返回下载目录可继续整理。':'请选择此文件的归档位置。');draw()
+}
+function flip(k){
+ cfg[k]=!cfg[k];log('能力与策略更新',({ocr:'OCR',macro:'安全归档宏',ask:'同名先询问',dynamic:'动态选取'})[k]+(cfg[k]?'已启用':'已关闭'))
+ if(phase==='运行中'&&stage>0&&stage<5){stage=k==='dynamic'?0:1;path=path.slice(0,2);schedule()}
+ if(phase==='等待确认'&&k==='ask'&&!cfg.ask)return run()
+ draw()
+}
+function panel(){
+ Array.from($('tabs').children).forEach((b,i)=>b.classList.toggle('active',i===tab))
+ $('tabs').firstChild.textContent=phase==='运行中'?'执行中':'任务'
+ const plan=path.length?path:[[goal,cfg.dynamic],['单份文件处理',false],['选择分类方式',true],[cfg.macro?'安全归档宏':'移动文件',false]]
+ $('panel').innerHTML=tab===2?'<div id="records">'+historyList.map(([a,b],i)=>'<div class="entry"><b>'+String(historyList.length-i).padStart(2,'0')+'　'+esc(a)+'</b><small>'+esc(b)+'</small></div>').join('')+'</div>':tab===1?
+ '<div class="block">调整后，下一次决策即时生效</div>'+[['dynamic','动态选取文件','关闭后按顺序'],['ocr','OCR 文字识别','模拟插件'],['macro','安全归档宏','预定义流程'],['ask','重名先询问','关闭后自动改名']].map(([k,t,h])=>'<label><input type="checkbox" '+(cfg[k]?'checked':'')+' onchange="flip(\''+k+'\')">'+t+'<small>'+h+'</small></label>').join('')+'<div class="msg"><strong>可用能力</strong>'+['读取正文','文件名分类',cfg.ocr&&'OCR',cfg.macro&&'安全归档宏','移动文件'].filter(Boolean).join(' · ')+'</div>':
+ '<div class="block">'+(path.length?'当前调用链':'任务结构')+'</div>'+plan.map(([t,d],i)=>'<div class="node" style="margin-left:'+((!path.length&&i===3?2:i)*15)+'px"><span class="tag '+(d?'dyn':'')+'">'+(d?'动态':'预定义')+'</span>'+t+'</div>').join('')+'<div class="msg"><strong>'+esc(notice[0])+'</strong>'+esc(notice[1])+'</div>'
+}
+function esc(t){return String(t).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')}
+function draw(){
+ const live=phase==='运行中',manual=phase==='人工接管',waiting=phase==='等待确认'
+ $('cursor').hidden=true
+ $('island').classList.toggle('live',live)
+ $('headline').textContent=phase==='就绪'?'若梦兔 · 实时助手':phase+'　'+goal
+ $('detail').textContent=phase==='就绪'?'在灵动岛下达目标，执行中也可以改口':notice[0]
+ $('pause').textContent=live?'暂停':'继续'
+ $('pause').disabled=!live&&!manual&&phase!=='已暂停'
+ $('stop').disabled=['已停止','已完成','就绪'].includes(phase)
+ $('send').textContent=live||waiting?'更新目标 ↗':'开始执行 ↗'
+ $('request').placeholder='例如，改成只处理 PDF'
+ const phrases=waiting?['自动保留两份','我来接管']:['只处理 PDF','全部整理','重名自动改名']
+ $('shortcuts').innerHTML=phrases.map(t=>'<button>'+t+'</button>').join('')
+ $('take').textContent=manual?'交还助手':'我来接管'
+ $('fault').textContent=cfg.ocr?'让 OCR 离线':'恢复 OCR'
+ $('side').innerHTML=dirs.map((d,i)=>(i===1?'<h4>归档目录</h4>':'')+'<button id="dir'+i+'" class="'+(dir===i?'active':'')+'" onclick="browse('+i+')"><span class="folder"></span>'+d+'<small class="push">'+files.filter(f=>f.dir===i).length+'</small></button>').join('')
+ $('folder').textContent=$('dir').textContent=dirs[dir]
+ const list=files.filter(f=>f.dir===dir)
+ $('qty').textContent=list.length+' 个项目'
+ $('files').innerHTML=list.map(f=>'<button id="file'+f.i+'" class="file '+(focus===f?'sel':'')+'" onclick="select('+f.i+')"><span class="paper" style="--tone:'+colors[f.i===4?1:f.i]+'"><b>'+labels[f.i===4?1:f.i]+'</b><i>'+f.kind+'</i></span>'+f.name+'<small>'+(f.i===4?'原有文件':f.dir?'已归档':f.kind==='TXT'?'可读正文':'扫描图像')+'</small></button>').join('')||'<div class="empty">此文件夹为空</div>'
+ $('progress').textContent='已归档 '+done+' / 4'
+ $('bar').style.width=done*25+'%'
+ $('status').textContent=manual?'人工接管中 · 选择下载文件后指定去向':phase+'　·　'+(cfg.ocr?'OCR 在线':'OCR 离线')
+ $('popup').innerHTML=waiting?'<div class="pop"><h3>目标文件夹有同名文件</h3><p>「'+dirs[focus.to]+'」中已有 '+focus.name+'，如何处理？</p><div class="row"><button class="primary" id="both">保留两份</button><button id="skip">跳过</button><button onclick="take()">我来处理</button></div></div>':manual&&focus&&!focus.dir?'<div class="pop"><h3>移动 '+focus.name+' 到</h3><div class="row" style="margin-top:12px">'+dirs.slice(1).map((d,i)=>'<button onclick="move('+(i+1)+',true)">'+d+'</button>').join('')+'<button class="bare" onclick="focus=null;draw()">取消</button></div></div>':''
+ if(waiting){
+  $('both').onclick=()=>move(focus.to)
+  $('skip').onclick=()=>{focus.skip=true;log('已跳过',focus.name+' 保留在下载目录。');phase='运行中';stage=0;focus=null;path=[];draw();schedule()}
+ }
+ panel()
+}
+$('ask').onsubmit=e=>{e.preventDefault();command($('request').value||goal)}
+$('shortcuts').onclick=e=>{if(e.target.tagName==='BUTTON')command(e.target.textContent)}
+$('tabs').onclick=e=>{if(e.target.tagName==='BUTTON'){tab=Array.from($('tabs').children).indexOf(e.target);panel()}}
+$('pause').onclick=()=>phase==='运行中'?halt('已暂停'):resume()
+$('take').onclick=take
+$('home').onclick=()=>browse(0)
+$('stop').onclick=()=>halt('已停止')
+$('speed').onchange=schedule
+$('fault').onclick=()=>flip('ocr')
+$('reset').onclick=init
+$('exit').onclick=()=>{clearTimeout(timer);if(parent!==window)parent.postMessage('exit-agent-demo','*');else location.href='index.html?variant=A'}
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();halt('已停止')}})
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&phase==='运行中')halt('已暂停')})
+init()
+</script></html>

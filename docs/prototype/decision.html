@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>混合决策演示 · 若梦兔</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6fa;color:#22263c;font:14px/1.55 "Segoe UI","Microsoft YaHei UI",sans-serif;--a:#5649cf;--line:#e4e6ef}
+main{width:min(1170px,95%);margin:auto;padding:22px 0}header,nav,.bar,.row,.actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}header{font-weight:600;color:#555b75}header svg{width:30px}small,.muted{color:#69718b;font-size:13px}.push{margin-left:auto}h1{font-size:27px;margin:19px 0 3px;letter-spacing:.5px}p{margin:0 0 18px;color:#616780}
+button,select{font:inherit;cursor:pointer;background:white;border:1px solid #dfe1ed;border-radius:8px;padding:8px 14px;color:inherit}button:hover:not(:disabled),button.on{border-color:var(--a);color:var(--a);background:#efedff}button:disabled{opacity:.45;cursor:default}button.primary{background:var(--a);color:white;border-color:var(--a);min-width:105px}nav{margin-bottom:14px}section,.bar{border:1px solid var(--line);background:white;border-radius:15px;min-width:0}.bar{padding:13px 17px;margin-bottom:14px}.bar strong{color:var(--a)}.grid{display:grid;grid-template-columns:1.08fr 1fr .93fr;gap:14px}section{padding:18px}h2{font-size:16px;margin:0 0 14px;display:flex;align-items:center;justify-content:space-between}h3{font-size:13px;color:#6c7186;font-weight:500;margin:16px 0 8px}.item{display:flex;gap:10px;align-items:center;padding:10px;border-radius:9px;margin-bottom:4px;border:1px solid transparent}.item small{font-size:12px}.item.active{background:#f2f0ff;border-color:#d8d3ff}.icon{display:grid;place-items:center;width:36px;height:40px;font:bold 11px Segoe UI;background:#e6f2ff;color:#236fb5;border-radius:6px}.icon.JPG{background:#ffeed9;color:#a96419}.icon.PDF{color:#bb4961;background:#ffeaee}.dest{margin-left:auto;text-align:right;font-size:12px;color:#696e86}.done{color:#087763}.folder{padding:7px 0;border-top:1px solid var(--line);font-size:13px}.folder b{color:#a17227;margin-right:7px}.folder small{display:block;padding-left:22px;overflow-wrap:anywhere}.track{height:5px;background:#eeeef6;border-radius:6px;overflow:hidden}.track div{height:100%;background:var(--a)}
+.node{position:relative;padding:9px 11px;border:1px solid var(--line);border-radius:8px;margin:0 0 10px;display:flex;align-items:center;gap:8px}.node:not(:first-child):before{content:'↳';position:absolute;left:-16px;top:6px;color:#8b91a5}.node:last-child{border-color:var(--a);background:#f6f5ff}.tag{font-size:12px;border-radius:5px;padding:2px 6px;background:#e8f2ff;color:#266499;white-space:nowrap}.dyn{color:#6342bf;background:#ebe5ff}.note{border-radius:10px;background:#f5f6fa;padding:13px;min-height:100px;overflow-wrap:anywhere}.note strong{display:block;margin-bottom:5px;color:var(--a)}label{display:flex;gap:8px;align-items:center;padding:9px 0;border-top:1px solid var(--line)}input{accent-color:var(--a);width:17px;height:17px}label small{margin-left:auto}.actions{margin-top:12px}.actions button{flex:1;padding:7px}.log{margin-top:14px}.log ol{padding:0;list-style:none;max-height:200px;overflow:auto;margin:0}.log li{border-top:1px solid var(--line);display:flex;gap:14px;padding:7px 2px;align-items:baseline}.log li:first-child{color:var(--a)}.log b{min-width:105px}.log code{color:#80869c}#tip{margin-bottom:13px}.warn{color:#a46416}
+@media(max-width:930px){.grid{grid-template-columns:1fr 1fr}.grid section:last-child{grid-column:1/-1}}@media(max-width:650px){.grid{display:block}section{margin-bottom:10px}.bar .push{margin:0}.log li{gap:6px;font-size:12px}.log b{min-width:75px}nav button{padding:7px}main{padding:12px 0}}
+</style>
+<main>
+<header><svg viewBox="0 0 36 36" fill="#594ecf"><rect width="36" height="36" rx="11"/><path fill="white" d="M11 16C4 -1 16 2 17 14h3C22 1 33 2 25 17C34 31 6 35 9 20Z"/><circle cx="15" cy="21" r="1.5"/><circle cx="22" cy="21" r="1.5"/></svg>若梦兔　/　决策实验室 <small class="push">本地模拟 · 无模型 · 不读写真实文件</small></header>
+<h1>自动整理收件箱</h1>
+<p>当可用能力突然变化，预定义流程和动态决策能否互相调用，完成后再回到原任务？</p>
+<nav id="cases"><button>正常归档</button><button>识别中断</button><button>同名冲突</button><button>禁止写入</button></nav>
+<div id="tip" class="muted"></div>
+<div class="bar"><button class="primary" id="play">▶ 开始运行</button><button id="step">单步</button><button id="stop">停止</button><button id="reset">重置</button>
+<select id="speed" aria-label="速度"><option value="1800">慢速</option><option selected value="1050">常速</option><option value="340">快速</option></select>
+<strong class="push" id="status"></strong><small id="count"></small></div>
+<div class="grid">
+<section><h2>模拟文件夹 <small id="progress"></small></h2><div class="track"><div id="fill"></div></div><h3>收件箱</h3><div id="files"></div><h3>归档结果</h3><div id="dirs"></div></section>
+<section><h2>当前调用链 <small>上层 → 子任务</small></h2><div id="stack"></div><div class="note" id="reason" aria-live="polite"></div><h3>最外层决策</h3><select style="width:100%" id="rootMode"><option value="fixed">预定义 · 按收件顺序</option><option value="dynamic">动态 · 优先处理可识别文件</option></select></section>
+<section><h2>运行环境 <small>运行中可改</small></h2>
+<label><input type="checkbox" id="ocr">OCR 文字识别<small>识别扫描件</small></label>
+<label><input type="checkbox" id="name">文件名分类<small>备用能力</small></label>
+<label><input type="checkbox" id="write">允许归档<small>写入权限</small></label>
+<label><input type="checkbox" id="rename">允许自动改名<small>保留两份</small></label>
+<div class="actions"><button id="conflict">制造同名冲突</button></div>
+<h3>可用能力</h3><div id="caps" class="muted"></div>
+</section></div>
+<section class="log"><h2>执行记录 <small>最新在上 · 每次调用与返回均可追溯</small></h2><ol id="history"></ol></section>
+</main>
+<script>
+function createRun(mode,scenario){
+ const files=[
+ {name:'差旅发票.jpg',text:'电子发票 合计 326 元'},
+ {name:'项目纪要.txt',text:'会议记录 讨论交付时间'},
+ {name:'扫描件.pdf',text:'采购合同 签署页'}
+ ]
+ const env={ocr:true,name:true,write:scenario!==3,rename:true}
+ const dirs={'财务':[],'会议':[],'合同':[],'待复核':[]}
+ const state={files,dirs,env,stack:[],history:[],active:null,phase:'待运行',mode,scenario}
+ const log=(title,msg)=>state.history.push({title,msg})
+ const enter=(label,dynamic=false)=>state.stack.push({label,dynamic})
+ const leave=()=>state.stack.pop()
+ const classify=t=>t.includes('发票')?'财务':t.includes('会议')||t.includes('纪要')?'会议':t.includes('合同')?'合同':'待复核'
+ const sources=f=>[
+  ['读取正文',f.name.endsWith('.txt'),f.text],
+  ['OCR',env.ocr&&!f.name.endsWith('.txt'),f.text],
+  ['文件名',env.name&&classify(f.name)!=='待复核',f.name],
+  ['人工复核',true,'']
+ ].filter(x=>x[1])
+ function* identify(f){
+  enter('选择识别方式',true)
+  while(true){
+   const [tool,,content]=sources(f)[0]
+   yield ['选择能力',f.name+' → '+tool+'。'+(tool==='人工复核'?'缺少可靠依据，转入待复核。':'按当前可用性优先读取正文，其次 OCR，再看文件名。')]
+   if(scenario===1&&f===files[0]&&tool==='OCR'&&!state.injected){
+    env.ocr=false;state.injected=true;log('环境变化','模拟 OCR 在调用前离线')
+   }
+   if(tool!==sources(f)[0][0]){
+    yield ['重新选择',tool+' 的选择条件已变化，重新查询能力。'];continue
+   }
+   const folder=classify(content)
+   yield ['得到分类',tool+' → '+(content||'没有可读内容')+' → '+folder]
+   leave()
+   return folder
+  }
+ }
+ function* archive(f,folder){
+  enter('归档宏')
+  const list=dirs[folder]
+  let target=f.name
+  yield ['调用归档宏','准备写入 '+folder+' / '+target+'，先检查权限与同名文件。']
+  while(true){
+   if(!env.write){
+    state.blocked=true
+    yield ['等待授权','归档权限已关闭。勾选「允许归档」后继续，或停止任务。']
+    state.blocked=false;continue
+   }
+   if(list.includes(target)){
+    enter('解决同名冲突',true)
+    if(!env.rename){
+     state.blocked=true
+     yield ['保护原文件','禁止覆盖。允许自动改名后继续，或停止任务。']
+     state.blocked=false;leave();continue
+    }
+    let n=2
+    do{target=f.name.replace('.', ' ('+(n++)+').')}while(list.includes(target))
+    yield ['选择保留两份','发现同名文件，选择新名称 '+target]
+    leave()
+    if(!env.rename)target=f.name
+    continue
+   }
+   list.push(target);f.dest=folder;f.saved=target
+   yield ['写入完成',folder+' / '+target]
+   leave();return
+  }
+ }
+ function nextFile(){
+  const pending=files.filter(f=>!f.dest)
+  const priority=f=>['读取正文','OCR','文件名','人工复核'].indexOf(sources(f)[0][0])
+  if(mode==='dynamic')pending.sort((a,b)=>priority(a)-priority(b))
+  return pending[0]
+ }
+ function* run(){
+  enter(mode==='fixed'?'顺序整理':'动态选取文件',mode==='dynamic')
+  while(files.some(f=>!f.dest)){
+   const f=state.active=nextFile()
+   yield ['选择文件',(mode==='fixed'?'按收件顺序处理 ':'优先处理能直接读取或识别的文件  ')+f.name]
+   enter('处理单个文件')
+   yield ['调用处理流程','先识别，再归档，最后核对文件。']
+   const folder=yield* identify(f)
+   yield ['返回处理流程','分类结果为「'+folder+'」，交给归档宏。']
+   yield* archive(f,folder)
+   yield ['返回处理流程','已核对 '+folder+' 中的 '+f.saved+'，返回上层。']
+   leave();state.active=null
+  }
+  leave()
+  return ['整理完成','共处理 '+files.length+' 个文件，待复核 '+files.filter(f=>f.dest==='待复核').length+' 个。']
+ }
+ function conflict(){
+  const f=state.active&&!state.active.dest?state.active:nextFile()
+  if(!f)return
+  const dir=classify(sources(f)[0][2])
+  if(!dirs[dir].includes(f.name))dirs[dir].push(f.name)
+  log('模拟已有文件',dir+' / '+f.name)
+ }
+ if(scenario===2)conflict()
+ const it=run()
+ return {state,conflict,next(){
+  const r=it.next();state.last=r.value;log(...r.value)
+  state.phase=r.done?'已完成':state.blocked?'等待处理':'执行中'
+ },stop(){it.return();state.stack=[];state.active=null;state.phase='已停止';log('用户停止','全部子任务已停止，已归档文件保持不变。')},
+ set(k,v){env[k]=v;log('环境变化',({ocr:'OCR',name:'文件名分类',write:'归档权限',rename:'自动改名'})[k]+(v?'已开启':'已关闭'))}}
+}
+</script>
+<script>
+const $=id=>document.getElementById(id)
+const tips=['点「开始运行」，观察每个文件如何从固定流程进入动态选择，再返回上层。','点「开始运行」，首张发票识别时 OCR 会自动离线。观察文件名回退和待复核结果。','点「开始运行」，归档宏遇到同名文件后会调用动态决策。取消自动改名可测试中断。','点「开始运行」，写入前会暂停。打开「允许归档」再继续，或直接停止。']
+let demo,s,timer,playing=false,scenario=0
+function paint(){
+ const end=['已完成','已停止'].includes(s.phase)
+ $('rootMode').disabled=s.phase!=='待运行'
+ $('status').textContent=(!playing&&s.phase==='执行中')?'已暂停':s.phase
+ $('count').textContent=s.history.length+' 条记录'
+ $('play').textContent=playing?'Ⅱ 暂停':end?'↻ 再跑一次':s.phase==='待运行'?'▶ 开始运行':'▶ 继续'
+ $('step').disabled=end
+ $('stop').disabled=end||s.phase==='待运行'
+ $('conflict').disabled=end||s.files.every(f=>f.dest)
+ for(const key in s.env){$(key).checked=s.env[key];$(key).disabled=end}
+ const n=s.files.filter(f=>f.dest).length
+ $('progress').textContent=n+' / 3 已归档'
+ $('fill').style.width=n/3*100+'%'
+ $('files').innerHTML=s.files.map(f=>{
+ const ext=f.name.split('.').pop().toUpperCase()
+ return '<div class="item '+(s.active===f?'active':'')+'"><div class="icon '+ext+'">'+ext+'</div><div>'+f.name+'<br><small>'+(ext==='TXT'?'可读正文':'扫描图像')+'</small></div><span class="dest '+(f.dest?'done':'')+'">'+(f.dest?'✓ '+f.dest:s.active===f?'处理中':'待处理')+'</span></div>'
+ }).join('')
+ $('dirs').innerHTML=Object.entries(s.dirs).map(([k,a])=>'<div class="folder"><b>▰</b>'+k+'　'+a.length+a.map(x=>'<small>'+x+'</small>').join('')+'</div>').join('')
+ const chain=s.stack.length?s.stack:s.phase==='待运行'?[{label:s.mode==='fixed'?'顺序整理':'动态选取文件',dynamic:s.mode!=='fixed'}]:[]
+ $('stack').innerHTML=chain.map((x,i)=>'<div class="node" style="margin-left:'+i*17+'px"><span class="tag '+(x.dynamic?'dyn':'')+'">'+(x.dynamic?'动态':'预定义')+'</span>'+x.label+'</div>').join('')
+ const [title,why]=s.phase==='已停止'?['已停止','不会再执行任何子任务。']:s.last||['等待开始','3 个文件，2 张扫描件。可先切换最外层的决策方式，比较处理顺序。']
+ $('reason').innerHTML='<strong>'+title+'</strong>'+why
+ $('caps').textContent=['读取正文',s.env.ocr&&'OCR',s.env.name&&'文件名分类',s.env.write&&'归档宏',s.env.write&&s.env.rename&&'改名'].filter(Boolean).join(' · ')
+ $('history').innerHTML=s.history.map(({title,msg},i)=>'<li><code>'+String(i+1).padStart(2,'0')+'</code><b>'+title+'</b><span>'+msg+'</span></li>').reverse().join('')||'<small>开始后，这里将显示每一步的依据和结果。</small>'
+}
+function pause(){clearTimeout(timer);playing=false}
+function reset(i=scenario){
+ pause();scenario=i;demo=createRun($('rootMode').value,i);s=demo.state
+ $('tip').textContent=tips[i]
+ Array.from($('cases').children).forEach((b,j)=>b.classList.toggle('on',j===i));paint()
+}
+function tick(){demo.next();if(s.phase!=='执行中')pause();paint();if(playing)timer=setTimeout(tick,+$('speed').value)}
+$('play').onclick=()=>{if(playing){pause();paint();return}if(['已完成','已停止'].includes(s.phase))reset();playing=true;tick()}
+$('step').onclick=()=>{pause();tick()}
+$('stop').onclick=()=>{pause();demo.stop();paint()}
+$('reset').onclick=$('rootMode').onchange=()=>reset()
+$('conflict').onclick=()=>{demo.conflict();paint()}
+Array.from($('cases').children).forEach((b,i)=>b.onclick=()=>reset(i))
+reset()
+for(const key in s.env)$(key).onchange=e=>{demo.set(key,e.target.checked);paint()}
+</script></html>
+

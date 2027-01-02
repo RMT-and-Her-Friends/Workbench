@@ -139,10 +139,13 @@ impl Catalog {
 }
 static CATALOG: LazyLock<Catalog> = LazyLock::new(|| {
     let mut c = Catalog::default();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
+    let bundled = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("strategy-plugins")));
+    for path in bundled
+        .into_iter()
+        .chain(crate::data_home::plugins().map(|dir| dir.join("strategies")))
     {
-        let path = dir.join("strategy-plugins");
         if path.exists() {
             match std::fs::read_dir(path) {
                 Err(e) => c.errors.push(e.to_string()),

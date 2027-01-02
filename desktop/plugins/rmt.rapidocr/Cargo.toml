@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "rmt-rapidocr"
+version = "1.1.0"
+edition = "2024"
+publish = false
+license = "MPL-2.0"
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = true
