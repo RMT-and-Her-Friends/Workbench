@@ -363,6 +363,20 @@ pub fn prepare(item: &Value, globals: &Value) -> Result<Program, String> {
     })
 }
 
+pub type FocusCheck = Box<dyn Fn() -> Result<bool, String> + Send>;
+
+#[derive(Default)]
+struct FramePolicy {
+    focus: Option<FocusCheck>,
+    stop_on_loss: bool,
+    deadline: Option<Instant>,
+}
+impl FramePolicy {
+    fn expired(&self) -> bool {
+        self.deadline.is_some_and(|until| Instant::now() >= until)
+    }
+}
+
 #[derive(Default)]
 pub struct Control {
     pub stop: AtomicBool,
@@ -371,8 +385,7 @@ pub struct Control {
     pub held_pauses: std::sync::atomic::AtomicUsize,
     pub held_resumes: std::sync::atomic::AtomicUsize,
     pub unfocused: AtomicBool,
-    pub focus: std::sync::OnceLock<(rmt_window::Target, bool)>,
-    deadline: std::sync::OnceLock<Instant>,
+    policy: Mutex<FramePolicy>,
     pub debug: Mutex<DebugState>,
 }
 #[derive(Default)]
@@ -384,60 +397,44 @@ pub struct DebugState {
     pub current: Value,
 }
 impl Control {
-    fn expired(&self) -> bool {
-        self.deadline
-            .get()
-            .is_some_and(|until| Instant::now() >= *until)
-    }
-
+    // One monitor follows the active synchronous frame, including during blocking device calls.
     fn watch(&self, done: std::sync::mpsc::Receiver<()>) -> Option<&'static str> {
-        let target = self.focus.get().filter(|(_, stop)| *stop);
         loop {
-            let remaining = self
-                .deadline
-                .get()
-                .map(|t| t.saturating_duration_since(Instant::now()));
-            let tick = Duration::from_millis(10);
-            let interval = match (target, remaining) {
-                (Some(_), Some(left)) => tick.min(left),
-                (None, Some(left)) => left,
-                (Some(_), None) => tick,
-                (None, None) => return None,
-            };
+            let mut interval = Duration::from_millis(10);
+            {
+                let policy = self.policy.lock().unwrap();
+                if self.stop.load(Ordering::Acquire) {
+                    return None;
+                }
+                let reason = if policy.expired() {
+                    Some("已达最长运行时间")
+                } else if policy.stop_on_loss
+                    && policy
+                        .focus
+                        .as_ref()
+                        .is_some_and(|check| !check().unwrap_or(false))
+                {
+                    Some("目标窗口失焦")
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    return (!self.stop.swap(true, Ordering::AcqRel)).then_some(reason);
+                }
+                if let Some(deadline) = policy.deadline {
+                    interval = interval.min(deadline.saturating_duration_since(Instant::now()));
+                }
+            }
             if !matches!(
                 done.recv_timeout(interval),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            ) || self.stop.load(Ordering::Acquire)
-            {
+            ) {
                 return None;
             }
-            let reason = if self.expired() {
-                "已达最长运行时间"
-            } else if target.is_some_and(|(w, _)| unsafe {
-                windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() != w.hwnd()
-            }) {
-                "目标窗口失焦"
-            } else {
-                continue;
-            };
-            return (!self.stop.swap(true, Ordering::AcqRel)).then_some(reason);
         }
     }
 
-    // Device calls poll the cancellation flag while the execution thread is inside them.
-    // Disconnect the monitor on every return path, including unwinding.
-    fn monitored<T>(
-        &self,
-        limit: u64,
-        run: impl FnOnce() -> Result<T, String>,
-    ) -> Result<T, String> {
-        if limit == 0 && !self.focus.get().is_some_and(|(_, stop)| *stop) {
-            return run();
-        }
-        if limit > 0 {
-            let until = Instant::now() + Duration::from_millis(limit);
-            self.deadline.set(until).map_err(|_| "运行时限已设置")?;
-        }
+    fn monitored<T>(&self, run: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
         std::thread::scope(|scope| {
             let (done, receiver) = std::sync::mpsc::channel();
             let monitor = std::thread::Builder::new()
@@ -455,24 +452,22 @@ impl Control {
 
     fn check(&self) -> Result<(), String> {
         loop {
-            if self.expired() {
-                self.stop.store(true, Ordering::Release);
-                return Err("已达最长运行时间".into());
-            }
-            if self.stop.load(Ordering::Acquire) {
-                return Err("已停止".into());
-            }
-            if let Some((window, terminate)) = self.focus.get() {
-                let lost =
-                    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
-                        != window.hwnd();
-                if lost && *terminate {
+            {
+                let policy = self.policy.lock().unwrap();
+                if policy.expired() {
                     self.stop.store(true, Ordering::Release);
-                    return Err("目标窗口失焦".into());
+                    return Err("已达最长运行时间".into());
                 }
-                self.unfocused.store(lost, Ordering::Release);
-                if lost {
-                    window.verify()?;
+                if self.stop.load(Ordering::Acquire) {
+                    return Err("已停止".into());
+                }
+                if let Some(check) = &policy.focus {
+                    let lost = !check()?;
+                    if lost && policy.stop_on_loss {
+                        self.stop.store(true, Ordering::Release);
+                        return Err("目标窗口失焦".into());
+                    }
+                    self.unfocused.store(lost, Ordering::Release);
                 }
             }
             if self.held_pauses.load(Ordering::Acquire) == 0
@@ -545,6 +540,50 @@ struct Execution<'a> {
 }
 impl Execution<'_> {
     fn invoke(&mut self, args: Values, path: &str) -> Result<(), String> {
+        let focus = self.host.focus_target(self.id)?;
+        let stop_on_loss = self
+            .plan
+            .items
+            .get(self.id)
+            .is_some_and(|item| item["focus"] == "stop");
+        let limit = self.plan.programs[self.id].settings.limit;
+        let previous = {
+            let mut policy = self.control.policy.lock().unwrap();
+            let mut deadline = policy.deadline;
+            if limit > 0 {
+                let until = Instant::now() + Duration::from_millis(limit);
+                deadline = Some(deadline.map_or(until, |parent| parent.min(until)));
+            }
+            std::mem::replace(
+                &mut *policy,
+                FramePolicy {
+                    focus,
+                    stop_on_loss,
+                    deadline,
+                },
+            )
+        };
+        let result = self.run_body(args, path);
+        *self.control.policy.lock().unwrap() = previous;
+        self.control.unfocused.store(false, Ordering::Release);
+        result
+    }
+    fn invoke_child(&mut self, args: Values, path: &str) -> Result<(), String> {
+        let result = self.invoke(args, path);
+        // The parent policy is active again. Only the child's final check decides its hook.
+        let hook = if result.is_ok() { "onEnd" } else { "onStop" };
+        if !self.trace.unknown
+            && let Some(other) = self.plan.items[self.id][hook]
+                .as_str()
+                .filter(|s| !s.is_empty())
+            && let Err(error) = self.host.finish_child(self.id, other)
+        {
+            self.trace
+                .enter(json!({"macro":self.id,"hook":hook,"hookError":error}));
+        }
+        result
+    }
+    fn run_body(&mut self, args: Values, path: &str) -> Result<(), String> {
         let program = &self.plan.programs[self.id];
         for (name, value) in args {
             self.vars.set(&name, value);
@@ -571,7 +610,7 @@ impl Execution<'_> {
                 debug: self.debug,
                 host: self.host,
             };
-            child.invoke(Values::new(), &format!("{path}开始 → "))?;
+            child.invoke_child(Values::new(), &format!("{path}开始 → "))?;
         }
         for round in 1i64.. {
             if !program.continuous && round > settings.times {
@@ -756,7 +795,7 @@ impl Execution<'_> {
                                 debug: self.debug,
                                 host: self.host,
                             };
-                            child.invoke(args, &format!("{path} → "))?;
+                            child.invoke_child(args, &format!("{path} → "))?;
                             let outputs = call.returns(&self.vars, &child.vars)?;
                             for (name, v) in &outputs {
                                 if name.starts_with("全局.") {
@@ -877,7 +916,13 @@ pub fn perform(
         debug,
         host,
     };
-    control.monitored(plan.programs[id].settings.limit, || frame.invoke(args, ""))?;
+    if plan.programs.values().any(|p| p.settings.limit > 0)
+        || plan.items.values().any(|item| item["focus"] == "stop")
+    {
+        control.monitored(|| frame.invoke(args, ""))?;
+    } else {
+        frame.invoke(args, "")?;
+    }
     Ok(frame
         .vars
         .values

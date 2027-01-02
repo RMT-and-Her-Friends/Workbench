@@ -148,15 +148,23 @@ export function renameReferences(doc:Library,owner:string|null,v:Variable,next?:
   const old=prefix+v.name
   const replacement=prefix+(next??v.name)
   const refs=new Set<string>()
+  function replaceToken(value:string,label:string){
+    return value.replace(/\$(?:全局\.)?[\p{L}\p{N}_]+/gu,token=>{
+      if(token!=='$'+old)return token
+      refs.add(label)
+      return '$'+replacement
+    })
+  }
+  function settings(item:Settings,label:string){
+    for(const key of ['delay','times','interval','limit','jitter','retries','retryDelay','spread'] as const){
+      const value=item[key]
+      if(typeof value==='string')item[key]=replaceToken(value,label)
+    }
+  }
+  if(!owner&&doc.defaults)settings(doc.defaults,'默认设置')
   for(const it of doc.items){
     const mark=()=>refs.add(it.name)
-    function rewrite(value:string){
-      return value.replace(/\$(?:全局\.)?[\p{L}\p{N}_]+/gu,token=>{
-        if(token!=='$'+old)return token
-        mark()
-        return '$'+replacement
-      })
-    }
+    const rewrite=(value:string)=>replaceToken(value,it.name)
     function updateGuard(n?:Guard){
       if(!n)return
       if(n.value&&['expression','findColor','findImage'].includes(n.kind))n.value=rewrite(n.value)
@@ -164,6 +172,7 @@ export function renameReferences(doc:Library,owner:string|null,v:Variable,next?:
       n.children?.forEach(updateGuard)
     }
     if(!owner||it.id===owner){
+      settings(it,it.name)
       for(const rule of it.rules??[])updateGuard(rule.guard)
       Object.values(it.quickGuards??{}).forEach(updateGuard)
     }

@@ -281,16 +281,12 @@ impl Job {
     }
     fn bind_target(&mut self, id: &str) -> Result<(), String> {
         let focus = self.plan.items[id]["focus"].as_str().unwrap_or("continue");
-        let watch = id == self.id && focus != "continue";
+        let watch = focus != "continue";
         if (self.plan.programs[id].needs_window || watch) && !self.windows.contains_key(id) {
             let token = bind(
                 &self.plan.items[id]["target"],
                 windows_list()?.as_array().ok_or("无法获取窗口")?,
             )?;
-            if watch {
-                let window = rmt_window::with_target(&token, &self.stop.stop, |t| Ok(t.clone()))?;
-                let _ = self.stop.focus.set((window, focus == "stop"));
-            }
             self.windows.insert(id.into(), token);
         }
         Ok(())
@@ -325,9 +321,7 @@ impl Job {
         let start = Instant::now();
         let mut trace = crate::engine::Trace::default();
         let control = self.stop.clone();
-        let result = self
-            .bind_target(&id)
-            .and_then(|_| perform(&plan, &id, &control, debug, &mut trace, args, &mut self));
+        let result = perform(&plan, &id, &control, debug, &mut trace, args, &mut self);
         self.pad.take();
         let mut unconfirmed = Vec::new();
         for ((_, key), mut held) in self.held.drain() {
@@ -379,6 +373,30 @@ impl Job {
     }
 }
 impl Host for Job {
+    fn focus_target(&mut self, id: &str) -> Result<Option<crate::engine::FocusCheck>, String> {
+        self.bind_target(id)?;
+        let focus = &self.plan.items[id]["focus"];
+        if focus != "stop" && focus != "pause" {
+            return Ok(None);
+        }
+        let window =
+            rmt_window::with_target(&self.windows[id], &self.stop.stop, |t| Ok(t.clone()))?;
+        let pause = focus == "pause";
+        Ok(Some(Box::new(move || {
+            let active = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+                == window.hwnd();
+            if !active && pause {
+                window.verify()?;
+            }
+            Ok(active)
+        })))
+    }
+    fn finish_child(&mut self, caller: &str, hook: &str) -> Result<(), String> {
+        if self.epoch != self.app.state::<Runtime>().epoch.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.spawn(caller, hook, Values::new())
+    }
     fn system(
         &mut self,
         id: &str,

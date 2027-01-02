@@ -130,7 +130,14 @@ fn deadline_cancels_in_flight_input_without_replaying_it() {
 #[test]
 fn completed_run_disarms_its_timer() {
     let control = Control::default();
-    control.monitored(50, || Ok(())).unwrap();
+    execute(
+        compile(&json!({"limit":"50","steps":[{"kind":"return","id":"done"}]})).unwrap(),
+        &control,
+        false,
+        &mut Trace::default(),
+        |_| Ok(()),
+    )
+    .unwrap();
     std::thread::sleep(Duration::from_millis(80));
     assert!(!control.stop.load(Ordering::Acquire));
 }

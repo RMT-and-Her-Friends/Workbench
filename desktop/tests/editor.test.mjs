@@ -258,3 +258,21 @@ test('组合策略复制、导出和导入会重建按下与松开目标',()=>{
   }
   assert.equal(merged.items[0].enabled,false)
 })
+
+test('运行设置引用覆盖默认值、文件夹和宏，单宏导出保留继承的全局变量',()=>{
+  const globals=['次数','延时','未用'].map(name=>({name,value:'1'}))
+  const folder={kind:'folder',id:'f',name:'目录',parent:null,delay:'$全局.延时'}
+  const item={kind:'macro',id:'a',name:'A',parent:'f',interval:'=$间隔 + $全局.延时',steps:[]}
+  const doc={globals,defaults:{times:'$全局.次数'},items:[folder,item]}
+  assert.deepEqual(renameReferences(doc,null,globals[0]),['默认设置'])
+  assert.deepEqual(renameReferences(doc,null,globals[1],'等待'),['目录','A'])
+  globals[1].name='等待'
+  renameReferences(doc,'a',{name:'间隔'},'周期')
+  assert.equal(item.interval,'=$周期 + $全局.等待')
+  assert.equal(folder.delay,'$全局.等待')
+  const out=scheme(doc,['a']).document
+  assert.deepEqual(out.globals.map(v=>v.name),['次数','等待'])
+  assert.equal(out.items[0].times,'$全局.次数')
+  renameReferences(doc,null,globals[0],'轮数')
+  assert.equal(doc.defaults.times,'$全局.轮数')
+})

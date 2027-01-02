@@ -150,6 +150,12 @@ pub fn macro_item<'a>(doc: &'a Value, id: &str) -> Result<&'a Value, String> {
 }
 
 pub trait Host {
+    fn focus_target(&mut self, _id: &str) -> Result<Option<FocusCheck>, String> {
+        Ok(None)
+    }
+    fn finish_child(&mut self, caller: &str, hook: &str) -> Result<(), String> {
+        self.trigger(caller, hook, Values::new())
+    }
     fn system(
         &mut self,
         _id: &str,
@@ -195,4 +201,143 @@ fn invalid_calls_fail_before_execution() {
     );
     doc["items"][1]["deleted"] = json!(true);
     assert!(Plan::build(&doc, "a").unwrap_err().contains("目标宏不存在"));
+}
+
+#[cfg(test)]
+mod synchronous {
+    use super::*;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct Probe {
+        hooks: Vec<String>,
+        keys: Vec<String>,
+        parent_lost: Arc<AtomicBool>,
+        child_lost: bool,
+        fail_input: bool,
+    }
+    impl Host for Probe {
+        fn focus_target(&mut self, id: &str) -> Result<Option<FocusCheck>, String> {
+            let parent_lost = self.parent_lost.clone();
+            let child_lost = self.child_lost;
+            let parent = id == "a";
+            Ok(Some(Box::new(move || {
+                Ok(if parent {
+                    !parent_lost.load(Ordering::Acquire)
+                } else {
+                    !child_lost
+                })
+            })))
+        }
+        fn press(&mut self, id: &str, key: &str) -> Result<(), String> {
+            self.keys.push(key.into());
+            if self.fail_input {
+                return Err("未确认".into());
+            }
+            if id == "b" {
+                self.parent_lost.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+        fn trigger(&mut self, caller: &str, id: &str, _: Values) -> Result<(), String> {
+            assert_eq!(caller, "b");
+            self.hooks.push(id.into());
+            Ok(())
+        }
+    }
+
+    fn run(
+        host: &mut Probe,
+        parent: &str,
+        child: &str,
+        focus: &str,
+        step: Value,
+    ) -> Result<Values, String> {
+        let plan = Plan::build(&json!({"items":[
+            {"id":"a","kind":"macro","focus":"stop","target":{},"limit":parent,"steps":[
+                {"id":"call","kind":"call","callee":"b"},{"id":"next","kind":"press","value":"G"}]},
+            {"id":"b","kind":"macro","focus":focus,"target":{},"limit":child,
+                "onEnd":"end","onStop":"stop","steps":[step]},
+            {"id":"end","kind":"macro","steps":[{"id":"e","kind":"return"}]},
+            {"id":"stop","kind":"macro","steps":[{"id":"s","kind":"return"}]}
+        ]}),"a").unwrap();
+        perform(
+            &plan,
+            "a",
+            &Control::default(),
+            false,
+            &mut Trace::default(),
+            Values::new(),
+            host,
+        )
+    }
+
+    #[test]
+    fn child_focus_and_parent_restoration() {
+        let press = json!({"id":"key","kind":"press","value":"F"});
+        let mut host = Probe {
+            child_lost: true,
+            ..Probe::default()
+        };
+        assert!(
+            run(&mut host, "0", "0", "stop", press.clone())
+                .unwrap_err()
+                .contains("失焦")
+        );
+        assert!(host.keys.is_empty());
+        assert_eq!(host.hooks, ["stop"]);
+
+        let mut host = Probe::default();
+        assert!(
+            run(&mut host, "0", "0", "pause", press)
+                .unwrap_err()
+                .contains("失焦")
+        );
+        assert_eq!(host.keys, ["F"]);
+        assert_eq!(host.hooks, ["end"]);
+    }
+
+    #[test]
+    fn earliest_deadline_including_focus_pause() {
+        for (parent, child, lost) in [("0", "30", false), ("30", "3000", false), ("0", "30", true)]
+        {
+            let mut host = Probe {
+                child_lost: lost,
+                ..Probe::default()
+            };
+            let start = Instant::now();
+            let step = if lost {
+                json!({"id":"key","kind":"press","value":"F"})
+            } else {
+                json!({"id":"wait","kind":"wait","value":"2000"})
+            };
+            assert!(
+                run(&mut host, parent, child, "pause", step)
+                    .unwrap_err()
+                    .contains("最长运行时间")
+            );
+            assert!(start.elapsed() < Duration::from_secs(1));
+            assert!(host.keys.is_empty());
+            assert_eq!(host.hooks, ["stop"]);
+        }
+    }
+
+    #[test]
+    fn unknown_input_skips_child_hooks() {
+        let mut host = Probe {
+            fail_input: true,
+            ..Probe::default()
+        };
+        assert!(
+            run(
+                &mut host,
+                "0",
+                "0",
+                "continue",
+                json!({"id":"key","kind":"press","value":"F"})
+            )
+            .is_err()
+        );
+        assert!(host.hooks.is_empty());
+    }
 }
