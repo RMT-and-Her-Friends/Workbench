@@ -163,6 +163,7 @@ pub struct Entry {
     parent: Option<String>,
     name: String,
     kind: String,
+    enabled: Option<bool>,
     instructions: Option<Vec<Instruction>>,
 }
 
@@ -216,6 +217,9 @@ fn merge(mut doc: Value, changes: Changes) -> Result<Value, String> {
                 return Err("文件夹不能保存指令".into());
             }
             row["steps"] = assemble(instructions)?;
+        }
+        if let Some(enabled) = entry.enabled {
+            row["enabled"] = json!(enabled);
         }
         row["name"] = json!(entry.name);
         if entry.parent.is_some() || !row["parent"].is_null() {

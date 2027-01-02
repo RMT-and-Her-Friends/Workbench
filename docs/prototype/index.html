@@ -4300,6 +4300,7 @@ for(let j of dict.values()){
 let d=db[j];d.items=d.items.map(i=>dict.get(i)??i)
 for(let row of d.s)if(dict.has(row[2].target)){row[2].target=dict.get(row[2].target);row[1]=db[row[2].target].n}
 }
+window.workspaceStore?.copied(dict)
 return a.map(i=>dict.get(i))}
 function cmCommit(){
 let a=cm.sel.slice(),p=cm.dest,op=cm.op,all=cmDeep(a)
@@ -4312,6 +4313,7 @@ pinned=pinned.filter(i=>!all.includes(i));tabs=tabs.filter(i=>!all.includes(i));
 cmReset();render();return toast('已移入回收站，可在右上角恢复')}
 if(!cmOptions().includes(p))return
 let names=cmNames(a,p)
+if(op==='复制'&&window.workspaceStore&&!workspaceStore.canCopy(all,p))return toast('请先保存所有指令，并选择库内的目标位置')
 if(op==='复制')a=cmCopy(a,p,names)
 else a.forEach((i,j)=>{db[i].p=p;delete db[i].rank;cmName(i,names[j])})
 cmReset();if(p<0)cmRoot();else{db[p].fold=false;cmOpen(p)}

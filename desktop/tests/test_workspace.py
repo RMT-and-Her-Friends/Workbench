@@ -213,6 +213,23 @@ class WorkspaceTests(unittest.TestCase):
           if(el.tagName==='INPUT'&&el.defaultValue!==el.value)el.dispatchEvent(new FocusEvent('blur'))
         }})()""")
 
+    @unittest.skipUnless(native, "持久化只在工作台验证")
+    def test_content_state(self):
+        self.run_js("cmOpen(cur().p); cm.sel=cmRows(); cmEnable(false); true")
+        self.restart()
+        self.assertIn("已停用", self.run_js("document.querySelector('main').innerText"))
+        self.run_js("cm.sel=cmRows(); cmEnable(true); true")
+        self.restart()
+        self.assertNotIn("已停用", self.run_js("document.querySelector('main').innerText"))
+
+    @unittest.skipUnless(native, "持久化只在工作台验证")
+    def test_copy_tree(self):
+        self.run_js("cmRoot();cm.sel=cmRows();cmOp('复制',-1);cmCommit();true")
+        self.restart()
+        self.assertIn("我的自动化 (2)", self.run_js("document.querySelector('main').innerText"))
+        self.run_js("cmOpen(cmRows().find(i=>db[i].n==='我的自动化 (2)'));cmOpen(cmRows()[0]);true")
+        self.assertIn("500 ms", self.run_js("document.querySelector('main').innerText"))
+
     def test_workspace(self):
         self.change(".pp input[data-f=v]", "1000")
         for action, count in [
