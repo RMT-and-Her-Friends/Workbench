@@ -2,6 +2,7 @@
 window.workspaceStore = (() => {
   const invoke = window.__TAURI__.core.invoke
   const keys = new Map()
+  const copySources = new Map()
   const indices = new Map()
   const real = new Set()
   // 撤销、重做和移动保留 uid，复制出来的新行单独分配库标识。
@@ -155,6 +156,7 @@ window.workspaceStore = (() => {
       const macro = row.kind==='macro'
       const i = add(row.name,-1,macro?3:-1,macro?'手动':'')
       bind(i,row.id,true)
+      copySources.set(i,row.id)
       db[i].on = row.enabled!==false
       db[i].fold = w.folded?.includes(row.id) ?? false
       if (macro) {
@@ -216,13 +218,17 @@ window.workspaceStore = (() => {
     return (p<0 || real.has(p)) && all.every(i=>real.has(i) && !svLimit(i))
   }
   function copied(dict) {
-    for (const i of dict.values()) bind(i,crypto.randomUUID(),true)
+    for (const [source,i] of dict) {
+      bind(i,crypto.randomUUID(),true)
+      copySources.set(i,copySources.get(source))
+    }
   }
   function entry(i) {
     const row = db[i]
     if (row.p>=0 && !real.has(row.p)) throw Error('不能将库内容移入模拟示例')
     const instructions = row.storedSteps && !svLimit(i) ? row.s.map(saveInstruction) : undefined
-    return {instructions,enabled:row.on,id:keys.get(i),parent:keys.get(row.p)??null,name:row.n,kind:row.k===3?'macro':'folder'}
+    const copyFrom = copySources.get(i)===keys.get(i) ? undefined : copySources.get(i)
+    return {instructions,copyFrom,enabled:row.on,id:keys.get(i),parent:keys.get(row.p)??null,name:row.n,kind:row.k===3?'macro':'folder'}
   }
   function collect() {
     wsRemember()
