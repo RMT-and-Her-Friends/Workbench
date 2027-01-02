@@ -400,6 +400,57 @@ pub fn save_workspace(
     library.save(revision, &document)
 }
 
+#[tauri::command]
+pub async fn run_wait(
+    window: WebviewWindow,
+    id: String,
+    revision: i64,
+    epoch: u64,
+    progress: tauri::ipc::Channel<Value>,
+) -> Result<Value, String> {
+    use tauri::Manager;
+    super::emergency::check(window.app_handle(), epoch)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let store = window.state::<Store>();
+        let library = store.library(&window)?;
+        window
+            .state::<rmt_desktop::Runtime>()
+            .run_wait(library, &id, revision, epoch, |event| {
+                let _ = progress.send(event);
+            })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn stop_wait(runtime: State<rmt_desktop::Runtime>, run: String) {
+    runtime.cancel(Some(&run))
+}
+
+#[tauri::command]
+pub fn wait_history(
+    window: WebviewWindow,
+    store: State<Store>,
+    id: String,
+) -> Result<Vec<Value>, String> {
+    Ok(store
+        .library(&window)?
+        .history(&id, None, 0)?
+        .into_iter()
+        .filter_map(|r| {
+            let mut details = r["details"].clone();
+            details.get("run")?;
+            match r["status"].as_str()? {
+                "running" => return None,
+                "interrupted" => details["result"] = json!("真实运行已中断"),
+                _ => {}
+            }
+            Some(details)
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

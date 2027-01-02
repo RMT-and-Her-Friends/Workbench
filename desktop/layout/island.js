@@ -121,7 +121,6 @@ function release() {
 window.onpointerup = window.onpointercancel = window.onblur = release
 window.onkeydown = e => {
   if (e.key==='Escape') action('diOpen(false)')
-  if (e.ctrlKey && e.altKey && e.key==='End') action('diPanic()')
 }
 send('ready')
 let covered = false

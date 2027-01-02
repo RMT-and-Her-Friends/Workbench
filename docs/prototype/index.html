@@ -1455,7 +1455,7 @@ ${btn('工作区','wsStart()','folder','nav '+(id===wsHome?'on':''))}${btn('新�
 ${btn('全局触发','tfOpen()','key','nav tfEntry')}${btn('运行','rnOpen()','play','nav rnEntry')}${btn('灵动岛<span class="grow"></span><small>'+(Object.keys(activeRuns).length?Object.keys(activeRuns).length+' 项运行中':'')+'</small>','diOpen()','pulse','nav')}
 <div class="tree">${navPrefs.pin&&pinned.length?foldGroup('置顶',pinned.map(i=>leaf(i,0,true)).join('')||'<small>已筛选</small>'):''}
 ${foldGroup(focusOnly?'已启用':'我的内容',list.map(i=>leaf(i)).join('')||wsEmptyNav(),btn('','cmRoot()','folder','bare','管理我的内容')+navSwitch())}${navPrefs.recent?stRecent():''}</div>
-<div class="foot flex">${btn('设置','go(14)','gear','nav grow '+(id===14?'on':''))}${variant==='A'&&!window.workspaceStore?`<button class="bare skyGlobal" title="切换兔眼会话" aria-label="兔眼" aria-pressed="${!!di.session}" onclick="di.session?skyExit():openRabbitEye()">${I('spark')}</button>`:''}${btn('',"gsEdit('theme',document.body.classList.contains('dark')?'浅色':'深色')",'sun','bare','切换深浅外观')}</div>`}
+<div id="waitControls" role="status">${waitControls()}</div><div class="foot flex">${btn('设置','go(14)','gear','nav grow '+(id===14?'on':''))}${variant==='A'&&!window.workspaceStore?`<button class="bare skyGlobal" title="切换兔眼会话" aria-label="兔眼" aria-pressed="${!!di.session}" onclick="di.session?skyExit():openRabbitEye()">${I('spark')}</button>`:''}${btn('',"gsEdit('theme',document.body.classList.contains('dark')?'浅色':'深色')",'sun','bare','切换深浅外观')}</div>`}
 let resizing=null,widths={left:0,right:0}
 function fitRails(changed){
 let app=$('#app'),a=$('aside'),p=$('.main>.panel')
@@ -1504,7 +1504,7 @@ let options={
 文件:[['新建宏','createNew()'],['新建文件夹','createNew(true)'],['全局搜索　Ctrl + K','search()'],['命令面板　Ctrl + Shift + P','search(true)'],['文件夹方案…','pkOpen()'],['导入方案…','pxOpen(0)'],['导出方案…','pxOpen(1)'],['关闭标签页','closeTab(currentId())'],['设置','go(14)']],
 编辑:[['撤销',macroNow&&'back(false)'],['重做',macroNow&&'back(true)'],['添加指令',macroNow&&'pickStep()'],['查找','search()']],
 视图:[[edNumbers?'✓ 显示行号':'显示行号','edToggleNumbers()'],['切换左侧导航','toggleLeft()'],['显示属性',"rightMode('info')"],['工具侧栏',"openAux('新标签页')"],['AI 助手',"openAux('AI 助手')"],['切换深浅外观',"gsEdit('theme',document.body.classList.contains('dark')?'浅色':'深色')"],['隐藏菜单　Alt','toggleMenus()']],
-运行:[[activeRuns[id]?'停止当前运行':'试运行当前宏',macroNow&&'run(currentId())'],['灵动岛','diOpen(true)'],['停止全部　Esc','stopAll()']],
+运行:[[activeRuns[id]||waitRuns.has(id)?'停止当前运行':'试运行当前宏',macroNow&&'run(currentId())'],['灵动岛','diOpen(true)'],['停止全部　Esc','stopAll()']],
 帮助:[['快捷键',`dockPanel('快捷键','<p>Ctrl + K　全局搜索</p><p>Ctrl + Shift + P　命令面板</p><p>Alt　切换菜单</p><p>Alt + W　关闭标签页</p><p>Esc　停止全部模拟任务</p>')`],['关于若梦兔',`dockPanel('若梦兔','<p>若梦兔工作台</p><p>指令编辑尚未接入，任务执行和 AI 建议仍为模拟。</p>')`]]}
 let arrow=(n,t)=>`<button class="bare" title="${t}" aria-label="${t}" onclick="jumpBy(${n})" ${trail[pos+n]===undefined?'disabled':''}>${I(n<0?'left':'right')}</button>`
 return `<div class="global">${btn('','toggleLeft()','rail','bare','切换左侧导航')}${arrow(-1,'后退')}${arrow(1,'前进')}<div class="menus">${menuHidden?btn('','toggleMenus()','more','bare','显示菜单'):Object.entries(options).map(([title,items])=>`<details><summary>${title}</summary><div>${items.map(([t,f])=>f?btn(t,'closeMenus();'+f,'','nav'):'<button class="nav" disabled>'+t+'</button>').join('')}</div></details>`).join('')}</div>${controls()}</div>`}
@@ -1625,7 +1625,7 @@ function previousAddFeature(k){if(k<0)return dockPanel('添加功能',types.map(
 function exportDemo(){pxOpen(1)}function previousExport(){let ids=[id];for(let i of ids)ids.push(...kids(i));dockPanel('导出预览','<p>包含 '+ids.length+' 项内容。仅导出原型示例数据，不可导入正式软件。</p>'+ids.map(i=>'<div>'+name(i)+'</div>').join(''),"download()",'下载 JSON')}
 function download(){let a=document.createElement('a'),ids=[id];for(let i of ids)ids.push(...kids(i));a.href=URL.createObjectURL(new Blob([JSON.stringify(ids.map(i=>({id:i,...db[i]})),null,2)],{type:'application/json'}));a.download='若梦兔-原型示例.json';a.click();$('#dlg').close()}
 function head(extra=''){let d=cur();return `<div class="tools">${btn(name(d.p),'go('+d.p+')','folder')}${I('right')}<span class="muted">${types[d.k]||'自动化'}</span></div><div class="head">${badge(ic(id))}<h1 class="grow clip">${name(id)}</h1>${sw(id)}${extra}</div>`}
-function runBtn(i,full=false){let r=activeRuns[i];return btn(full?r?'停止':'试运行':'',`run(${i})`,r?'stop':'play',full?'pri':'bare',(r?'停止':'模拟运行')+db[i].n)}
+function runBtn(i,full=false){let r=activeRuns[i]||waitRuns.get(+i);return btn(full?r?'停止':'试运行':'',`run(${i})`,r?'stop':'play',full?'pri':'bare',(r?'停止':waitMode(i)&&window.workspaceStore?'真实试运行':'模拟预览')+db[i].n)}
 // 独立宏编辑原型：比较右侧、行内和弹窗参数编辑，不发送真实输入。
 Object.assign(paths,{loop:'M4 10V8Q4 5 8 5H19L16 2M20 14V16Q20 19 16 19H5L8 22M19 5L16 8M5 19L8 16',grip:'M9 5h.3M15 5h.3M9 12h.3M15 12h.3M9 19h.3M15 19h.3',next:'M5 5L15 12L5 19ZM19 5V19',copy:'M9 9H20V20H9ZM5 15H3V3H15V5',trash:'M4 6H20M9 6V3H15V6M6 6L7 21H17L18 6M10 10V17M14 10V17',dot:'M18 12A6 6 0 1 0 6 12A6 6 0 1 0 18 12',find:'M3 9V3H9M15 3H21V9M21 15V21H15M3 15V21H9M15 12A3 3 0 1 0 9 12A3 3 0 1 0 15 12',variable:'M8 3Q5 3 5 7V10L2 12L5 14V17Q5 21 8 21M16 3Q19 3 19 7V10L22 12L19 14V17Q19 21 16 21'})
 let mode='A',inspecting=true,folds={},groupIndex=1,dragLine=-1,anchor=1,edited={},queries={},libraryAt=0,seq=0,marks={},lastTrace={},recentSteps=[1,2,3],savedChoice={}
@@ -1936,13 +1936,76 @@ function breakAt(j){if(!S()[j])return;meta(j).bp=!meta(j).bp;let r=activeRuns[id
 function plan(i){let a=structuredClone(db[i].s);stamp(a);let result=[]
 for(let j=0;j<a.length;){let g=a[j][2].g,start=j++;if(g)while(a[j]?.[2].g===g)j++;let part=a.slice(start,j).filter(x=>!x[2].off);for(let n=0;n<(g?groups[g].times:1);n++)result.push(...part)}
 return result}
-function begin(i,pause,zArgs={}){if(svErrors(i).length){if(i===id)svFocus(svErrors(i)[0].uid);toast('有参数尚未通过校验，已暂停启动');return false}if(db[i]?.tree&&!activeRuns[i]&&!db[i].trashed){let bad=rxScan(i).find(x=>x.errors.some(e=>e.stop));if(bad){if(i===id&&!tgSender)rxOpen(bad.key,4);toast('请先修复引用 · '+bad.label);return false}}if(i===id)bmClear();if(db[i].trashed||activeRuns[i])return false;di.pick=+i;di.flash=null;if(db[i].tree)db[i].s.forEach(row=>delete flowFold[row[2]?.uid]);if(i===id&&cur().k===3)setContext(true);stamp(db[i].s);let s=db[i].tree?tgPlan(i,zArgs):plan(i);if(!s.length){toast('没有已启用的指令');return false}
+function begin(i,pause,zArgs={}){if(waitRuns.has(+i))return toast('请先停止当前试运行');if(svErrors(i).length){if(i===id)svFocus(svErrors(i)[0].uid);toast('有参数尚未通过校验，已暂停启动');return false}if(db[i]?.tree&&!activeRuns[i]&&!db[i].trashed){let bad=rxScan(i).find(x=>x.errors.some(e=>e.stop));if(bad){if(i===id&&!tgSender)rxOpen(bad.key,4);toast('请先修复引用 · '+bad.label);return false}}if(i===id)bmClear();if(db[i].trashed||activeRuns[i])return false;di.pick=+i;di.flash=null;if(db[i].tree)db[i].s.forEach(row=>delete flowFold[row[2]?.uid]);if(i===id&&cur().k===3)setContext(true);stamp(db[i].s);let s=db[i].tree?tgPlan(i,zArgs):plan(i);if(!s.length){toast('没有已启用的指令');return false}
 if(db[i].tree)gReadLog(+i,zArgs);activeRuns[i]={hBase:hCapture(+i),s,owner:+i,tick:0,pause:pause||s[0][2].bp,at:0};if(db[i].tree){um(i).dbSeek=-1;dbStamp(s);Object.assign(activeRuns[i],{lines:db[i].s.map(x=>x[2].uid),scene:um(i).example,kind:pause?'调试':'试运行'});Object.assign(activeRuns[i],{cfg:{...um(i).tgCfg,window:tgWin(i),loss:tgLoss(i)},sourceId:tgSender?.id});if(tgSender)activeRuns[i].kind=tgLabel(tgSender);else db[i].v=0}if(db[i].demoRole&&typeof agentVisit==='function'){
  let r=activeRuns[i];r.agent={...agentConfig(i),done:{},dest:['sub','archive'].includes(db[i].demoRole)?{1:'合同'}:{}}
  agentVisit(r)
 }
 openRun=false;if($('#rn'))rnDraw();else if(!$('#tfList'))render();return true}
-function run(i){if(activeRuns[i])return stop(i);begin(i,false)}
+// 固定等待试运行使用独立的运行状态，避免模拟调试计时器推进真实任务。
+const waitRuns=new Map(), waitResults=new Map(), waitRecords=new Map()
+function waitMode(i){return db[i]?.storedSteps&&db[i].k===3}
+function waitHistory(i){
+ const rows=waitRecords.get(i)||[]
+ return '<div class="flex spread"><b>试运行记录</b><small>最近 50 条</small></div>'+ (rows.map(r=>`
+ <div class="dbActive" style="margin:8px 0;padding:12px"><div class="flex"><b>${esc(r.result)}</b><span class="grow"></span>${esc(r.source)} · 耗时 ${r.elapsed==null?'未记录':r.elapsed+' ms'}</div>
+ <p>${r.steps.length?esc(r.steps.join(' → ')):'中断前进度未记录'}</p><small>修订 ${r.revision} · 实例 ${esc(r.run)}</small></div>`).join('')||'<p>暂无试运行记录</p>')
+}
+const waitSafety={blocked:false,ready:true}
+function waitControls(){
+ const jobs=[...waitRuns.keys()].map(i=>`<button class="nav" onclick="waitStop(${i})">${I('stop')}<span class="clip">停止 · ${esc(db[i].n)}</span></button>`).join('')
+ const warning=waitSafety.ready?'':'<small>急停快捷键不可用 · 禁止无人值守输入</small>'
+ const status=waitSafety.blocked?btn('恢复运行','waitRestore()','play','nav','已急停，恢复后允许新任务'):jobs&&waitSafety.ready?'<small>急停　R + M + T</small>':''
+ return jobs+warning+(waitSafety.blocked?'<small>已急停 · 禁止新启动</small>':'')+status
+}
+function waitRefresh(){
+ const region=$('#waitControls')
+ if(region)region.innerHTML=waitControls()
+}
+function waitRestore(){
+ if(window.workspaceStore)return workspaceStore.restoreRuns()
+ waitSafety.blocked=false;di.block=false;waitRefresh();island()
+}
+function waitPaint(i){
+ waitRefresh()
+ if(+i!==id)return
+ const r=waitRuns.get(i),label=r?.label||waitResults.get(i)||'就绪 · 真实试运行（仅固定等待）'
+ const bar=$('.stMacro')
+ if(bar)bar.outerHTML=stMacro()
+ if($('#trace'))$('#trace').textContent=label
+ if(cur().v===3&&$('main .page'))render()
+}
+function waitDone(i,record){
+ waitRuns.delete(i)
+ waitResults.set(i,record.result)
+ waitRecords.set(i,[record,...(waitRecords.get(i)||[])].slice(0,50))
+ waitPaint(i)
+}
+function waitStart(i){
+ if(waitSafety.blocked)return toast('已急停，请先恢复运行')
+ const errors=svErrors(i)
+ const rowsToRun=db[i].s
+ const bad=rowsToRun.findIndex(row=>!row[2].off&&(svWaitValue(row)===null||errors.some(e=>e.uid===row[2].uid)))
+ if(bad>=0){
+  const [k,,m]=rowsToRun[bad],label=m.label||steps[k]
+  const reason=errors.find(e=>e.uid===m.uid)?.msg||(k===3||m.type==='wait'?'等待时间无效，请使用固定毫秒':m.type?.includes(':')?'插件依赖未接入':'仅支持固定等待')
+  const message=(svLimit(i)?'未保存 · ':'')+'第 '+(bad+1)+' 步 · '+label+' · '+reason
+  waitResults.set(i,message);waitPaint(i);return toast(message)
+ }
+ if(window.workspaceStore)return workspaceStore.startWait(i)
+ const rows=db[i].s.filter(x=>!x[2].off)
+ if(!rows.length||rows.some(x=>svWaitValue(x)===null))return toast('请添加固定毫秒等待')
+ const r={label:'模拟预览 · 等待中'}
+ waitRuns.set(i,r);waitPaint(i)
+ const started=performance.now()
+ r.finish=result=>{clearTimeout(r.timer);waitDone(i,{result,source:'模拟预览',revision:'示例',run:'示例',steps:rows.map(x=>x[1]),elapsed:Math.round(performance.now()-started)})}
+ r.timer=setTimeout(()=>r.finish('模拟预览已完成'),rows.reduce((sum,x)=>sum+Number(svWaitValue(x)),0))
+}
+function waitStop(i){
+ if(window.workspaceStore)return workspaceStore.stopWait(i)
+ waitRuns.get(i)?.finish('模拟预览已停止')
+}
+function run(i){i=+i;if(waitRuns.has(i))return waitStop(i);if(activeRuns[i])return stop(i);if(waitMode(i))return waitStart(i);begin(i,false)}
 function debugToggle(){if(activeRuns[id]?.agent?.wait)return toast('请先处理同名文件');if(activeRuns[id]?.groupPause)return diPause(id);um().dbSeek=-1;setContext(true);let r=activeRuns[id];if(!r)return begin(id,true);if(r.agent)r.agent.manual=false;r.pause=!r.pause;render()}
 function single(){if(activeRuns[id]?.groupPause)return toast('请先解除统一暂停');if(activeRuns[id]?.blur)return toast('请先恢复目标窗口');um().dbSeek=-1;setContext(true);let r=activeRuns[id];if(!r)return begin(id,true);r.pause=true;advance(id)}
 function advance(i){let r=activeRuns[i]
@@ -1951,6 +2014,7 @@ if(r.agent?.manual&&!r.pause)r.agent.manual=false
 zDispatch(r);if(++r.at>=r.s.length)return stop(i,'已完成');if(r.agent)agentVisit(r);if(r.s[r.at][2].bp||rnHit(r)){r.pause=true;r.hitAt=r.at;if(r.rnBreak===r.at)r.rnBreak=null};if($('#rn')){if(!rnHist&&+i===rnId)rnDraw();else rnUpdate(+i);island();return}if(+i===id&&isMacro()&&!$('#tfList'))render()
 if(+i===id&&isMacro()){let j=S().findIndex(x=>x[2].uid===r.s[r.at][2].uid);if(j>=0&&folds[gid(j)]){folds[gid(j)]=false;render()}paint(true)}island()}
 function paint(scroll=false){if($('#debugProps')&&activeRuns[id])$('#debugProps').innerHTML=debugProps(activeRuns[id]);let t=$('#trace');if(!t)return;let r=activeRuns[id];document.querySelectorAll('.executing').forEach(x=>x.classList.remove('executing'))
+if(!r&&waitMode(id)){t.textContent=waitRuns.get(id)?.label||waitResults.get(id)||(window.workspaceStore?'就绪 · 真实试运行（仅固定等待）':'就绪 · 模拟预览（仅固定等待）');return}
 if(!r&&cur().k===3&&traces[id]){t.innerHTML=lastTrace[id]+'　'+btn('查看本次记录','dbInspectLast()','clock','bare');return}if(!r){t.innerHTML=I('save')+' '+(lastTrace[id]||'就绪 · 模拟执行')+'　<small>点击行号设置断点</small>';return}
 if(cur().k===3&&um().dbSeek===-2)flowPaint({s:um().dbChosen.rows,at:um().dbEvent});else if(cur().k===3&&um().dbSeek>=0)flowPaint({...r,at:um().dbSeek});else flowPaint(r);if(r.groupPause)r={...r,pause:true};let x=r.s[r.at],row=$('[data-u="'+(cur().k===3&&um().dbSeek===-2?um().dbChosen.rows[um().dbEvent][2].uid:cur().k===3&&um().dbSeek>=0?r.s[um().dbSeek][2].uid:x[2].uid)+'"]');if(row){row.classList.add('executing');if(scroll)row.scrollIntoView({block:'nearest'})}
 t.innerHTML=I(r.pause?'pause':'play')+' '+(r.pause?diState(r):'模拟运行中')+'　'+(r.at+1)+' / '+r.s.length+'　'+steps[x[0]];let toggle=$('.mtools button[onclick="debugToggle()"]');if(toggle)toggle.innerHTML=I(r.pause?'play':'pause')+(r.pause?'继续':'暂停')}
@@ -1986,7 +2050,7 @@ ${m?`<div class="compose"><textarea id="prompt" rows="2" aria-label="输入等�
 function ask(q){let m=q.match(/(\d+(?:\.\d+)?)\s*(ms|毫秒|秒|s)/i);if(!m||!q.includes('等'))return toast('示例仅支持等待指令，请输入等待时间和单位');drafts[id]='';chats[id]={q,ms:+m[1]*(['秒','s'].includes(m[2])?1000:1)};render()}
 function acceptAI(){railState().object=true;setContext(true);snap();cur().s.push([3,chats[id].ms+' ms']);delete chats[id];cur().v=0;selection=anchor=cur().s.length-1;done('已添加，可撤销')}
 function stop(i,reason='已停止'){if(!activeRuns[i])return;diEnd(i,reason);if(db[i].tree){let rec=dbCapture(activeRuns[i],reason);reason=rec.status;if(reason==='已完成')gPublish(+i,rec.rows,null,activeRuns[i].hBase);if(!$('#rn')&&gsVal.onError&&['失败','待核对'].includes(reason)&&id===+i){cur().v=3;um(i).dbView=true;setContext(true)}}if(db[i].tree)traces[i]={name:db[i].n,rows:activeRuns[i].s.slice(0,activeRuns[i].at+1)};db[i].logs.unshift(new Date().toLocaleTimeString()+' · 模拟运行 · '+reason);db[i].logs.splice(gsVal.history);lastTrace[i]=reason;if(activeRuns[i].sourceId){um(i).tgLogs.unshift([new Date().toLocaleTimeString('zh-CN',{hour12:false}),activeRuns[i].kind+' · '+reason]);um(i).tgHold=null}delete activeRuns[i];if(!Object.keys(activeRuns).length)openRun=false;if($('#rn'))rnEnded(+i);else if(!$('#tfList'))render();else{refreshLeft();document.querySelector('.tfEntry')?.classList.add('on')}if(gsVal.notify||reason==='失败')toast(db[i].n+' · '+reason)}
-function stopAll(){if(rcOn())rcStop();Object.keys(activeRuns).forEach(i=>stop(i));openRun=false;island()}
+function stopAll(){for(const i of waitRuns.keys())waitStop(i);if(rcOn())rcStop();Object.keys(activeRuns).forEach(i=>stop(i));openRun=false;island()}
 function oldIsland(){if(rcHere()&&(rcOn()||um().rc.phase==='已暂停')){$('#live').innerHTML=rcStatus();return}let a=Object.keys(activeRuns);$('#live').innerHTML=a.length||openRun?`<div class="island"><div class="flex spread">${btn('<span class="dot">模拟运行 · '+a.length+'</span>','diOpen()',openRun?'up':'down')}${a.length?btn('停止全部','stopAll()','stop'):''}</div>${openRun?a.map(i=>{let r=activeRuns[i],j=r.at;return `<div class="row"><div class="grow"><b>${name(i)}</b><br><small>${r.pause?'已暂停':steps[r.s[j][0]]} · ${j+1}/${r.s.length} · ${r.tick}s</small></div>${btn('',`activeRuns[${i}].pause=!activeRuns[${i}].pause;island();paint()`,r.pause?'play':'pause','bare',r.pause?'继续':'暂停')}${btn('','stop('+i+')','stop','bare','停止')}</div>`}).join('')||'<div class="row">暂无运行中的自动化</div>':''}</div>`:''}
 document.addEventListener('keydown',e=>{if($('#dlg').open)return;if(e.key==='Escape'){if(narrow()&&!hiddenLeft)toggleLeft();else stopAll();return}if(e.ctrlKey&&e.key.toLowerCase()==='k'){e.preventDefault();search()}if(e.target.matches('input,select,textarea'))return;if(e.ctrlKey&&e.key==='z'&&cur().k===3){e.preventDefault();back(false)}if(e.altKey&&e.key.toLowerCase()==='w'){e.preventDefault();closeTab(id)}})
 // 流程编辑原型。使用父指令和分支标识维护结构，按执行顺序展示。
@@ -2284,7 +2348,7 @@ dbCapture({s,at:n===3?7:s.length-1},n===3?'已停止':'已完成',['09:21:03','0
 um().example=0}
 function dbInspectLast(){cur().v=3;dbInspect(um().historyRuns[0].num)}function dbLive(){return activeRuns[id]}
 function dbReturn(){cur().v=0;um().dbSeek=-1;setContext(true);render();paint(true)}
-function dbGoHistory(){um().dbSeek=-1;cur().v=3;um().dbView=false;setContext(true);render()}
+function dbGoHistory(){if(waitMode(id))window.workspaceStore?.history(id);um().dbSeek=-1;cur().v=3;um().dbView=false;setContext(true);render()}
 function dbRecordTool(n){cur().v=3;dbInspect(n)}function dbInspect(n){um().dbSeek=-1;um().dbChosen=um().historyRuns.find(x=>x.num===n);um().dbEvent=um().dbChosen.rows.length-1;um().dbView=true;setContext(true);render();dbScroll()}
 function dbScroll(){$('.evActive')?.scrollIntoView({block:'nearest'})}
 function dbPick(i){um().dbEvent=Math.max(0,Math.min(um().dbChosen.rows.length-1,i));setContext(true);render();dbScroll()}
@@ -2300,6 +2364,7 @@ function dbRows(){
 let found=um().historyRuns.filter(r=>(um().dbFilter==='全部'||r.status===um().dbFilter)&&[r.kind,r.time,r.status,'#'+r.num,...r.rows.flatMap(([k,v,m])=>[steps[k],m.trace.result,m.trace.error])].join(' ').includes(um().dbQuery.trim()))
 return `<div class="dbRow dbHead"><span>状态</span><span>开始时间</span><span>来源</span><span>耗时</span><span>步数</span><span>结果</span></div>`+found.map(r=>`<button class="dbRow bare ${r===um().dbChosen?'dbSelected':''}" onclick="dbInspect(${r.num})">${dbStatus(r.status)}<span>${r.time}</span><span>${r.kind}</span><span>${dbTime(r.cost)}</span><span>${r.rows.length}</span><span class="clip">${esc(r.status==='已停止'?'手动停止':r.rows.at(-1)[2].trace.result)}</span></button>`).join('')+(!found?'<p>没有匹配的运行记录。</p>':'')}
 function dbHistory(){
+if(waitMode(id))return waitHistory(id)
 let r=um().dbChosen
 let top=dbLive()?`<div class="dbActive flex spread"><span>当前模拟${dbLive().pause?'已暂停':'运行中'}</span>${btn('返回调试','dbReturn()','left','bare')}</div>`:''
 if(!um().dbView)return top+`<div class="flex spread dbFilters">${pill(['全部','已完成','失败','待核对','有忽略项','已停止'],um().dbFilter,t=>`um().dbFilter='${t}';render()`)}${btn('','stReveal(this)','search','bare','查找运行记录')}<input class="stOptional" value="${esc(um().dbQuery)}" placeholder="搜索指令、结果或时间" aria-label="搜索运行记录" oninput="um().dbQuery=this.value;$('#dbRows').innerHTML=dbRows()"></div><div class="flex spread"><b>本次会话</b><small>${um().historyRuns.length} 条记录　·　点击记录查看轨迹</small></div><div id="dbRows">${um().historyRuns.length?dbRows():uEmptyLog()}</div>`
@@ -2311,7 +2376,14 @@ function dbVars(rows,i){
 let t=rows[i][2].trace,old=rows[i-1]?.[2].trace.vars||{}
 let vals=Object.entries(t.vars).sort(([a,x],[b,y])=>Number(fvPins.has(b))-Number(fvPins.has(a))||Number(y!==old[b])-Number(x!==old[a]))
 return `<div class="dbSub flex spread"><b>变量快照</b>${btn(dbDiff?'显示全部':'只看变化','dbDiff=!dbDiff;render()','','bare')}</div>`+(vals.filter(([n,v])=>!dbDiff||old[n]!==v).map(([n,v])=>`<div class="dbKV flex spread"><button class="bare clip" onclick="fvWatch(this.dataset.n)" data-n="${esc(n)}" title="固定关注">${fvPins.has(n)?'★ ':''}$${esc(n)}</button><span class="${old[n]!==v?'green':''}">${n in old&&old[n]!==v?'<small>'+esc(old[n]??'无值')+' → </small>':''}${esc(v??'无值')}</span></div>`).join('')||'<small>这一步没有改变变量</small>')}
-function dbSummary(){if(!um().dbChosen)return uEmptyLog();
+function dbSummary(){
+if(waitMode(id)){
+ const latest=waitRecords.get(id)?.[0],job=waitRuns.get(id)
+ if(job)return '<h4>当前试运行</h4><p>'+esc(job.label)+'</p>'+btn('停止','waitStop(id)','stop')
+ if(!latest)return uEmptyLog()
+ return '<h4>最近一次试运行</h4><p>'+esc(latest.result)+'</p>'+propLine('启动方式',esc(latest.source))+propLine('实际耗时',latest.elapsed==null?'未记录':latest.elapsed+' ms')+propLine('已进入步骤',latest.steps.length?latest.steps.length+' 步':'未记录')+btn('返回编辑','tgTab(0)','left','bare')
+}
+if(!um().dbChosen)return uEmptyLog();
 let r=um().dbChosen,i=um().dbView?um().dbEvent:r.rows.length-1,[k,v,m]=r.rows[i],t=m.trace
 return `<div class="dbSide"><div class="flex spread"><small>${um().dbView?'步骤快照':'最近选中'}　·　#${r.num}</small>${dbStatus(r.status)}</div>
 <h2>${steps[t.childKind??k]}</h2>${zTrace(t)}${propLine('位置','第 '+(r.lines.indexOf(m.uid)+1)+' 步 · '+(t.path||'主流程'))}${propLine('指令参数',t.childValue??v)}${propLine('执行结果',t.result)}
@@ -2996,13 +3068,15 @@ function diBatch(){
 let a=Object.values(activeRuns),resume=a.some(r=>r.groupPause)
 for(let r of a)if(resume)r.groupPause=false;else if(!r.pause&&!r.blur)r.groupPause=true
 render()}
-function diTrigger(){di.block=!di.block;render();toast(di.block?'已暂停新触发，现有任务继续运行':'已恢复触发')}
+function diTrigger(){if(waitSafety.blocked)return waitRestore();di.block=!di.block;render();toast(di.block?'已暂停新触发，现有任务继续运行':'已恢复触发')}
 function diEnd(i,reason){
 let r=activeRuns[i];if(!r)return
 di.history.unshift({i:+i,state:reason,ms:r.elapsed||0,at:Math.min(r.s.length,r.at+1),time:new Date().toLocaleTimeString('zh-CN',{hour12:false})})
 di.history=di.history.slice(0,12)
 di.flash=di.history[0];clearTimeout(di.fade);di.fade=setTimeout(()=>{di.flash=null;island()},3500)}
 function diPanic(){
+ if(window.workspaceStore)workspaceStore.emergency()
+ else {waitSafety.blocked=true;waitRefresh()}
 di.block=true;stopAll();openRun=true;di.tab='任务';island();toast('已急停，自动触发已暂停')}
 function diStop(i){let keep=openRun;stop(i);openRun=keep;island()}
 function diTab(tab){di.tab=tab;openRun=true;island()}
@@ -3023,8 +3097,14 @@ di.pos={x:e.clientX-di.drag.dx,y:e.clientY-di.drag.dy};diPlace()})
 for(let ev of ['pointerup','pointercancel','blur'])window.addEventListener(ev,()=>{if(di.drag&&di.pos&&di.pos.y<22)di.pos.y=4;di.drag=null;diPlace()})
 window.addEventListener('resize',diPlace)
 document.addEventListener('pointerdown',e=>{if(openRun&&!di.pinned&&!e.target.closest('#live,#demoDock,#tidePrefs,dialog,[onclick*="openRun"],[onclick*="diOpen"]'))diOpen(false)},true)
+const panicKeys=new Set()
+window.addEventListener('blur',()=>panicKeys.clear())
+window.addEventListener('keyup',e=>panicKeys.delete(e.code),true)
 window.addEventListener('keydown',e=>{
-if(e.ctrlKey&&e.altKey&&e.key==='End'&&!($('#dlg').open&&$('#gsCapture'))&&!hkListen&&!(kmHere()&&km().field)){e.stopImmediatePropagation();e.preventDefault();diPanic()}
+if(!window.workspaceStore&&!e.repeat&&['KeyR','KeyM','KeyT'].includes(e.code)){
+ panicKeys.add(e.code)
+ if(panicKeys.size===3){e.stopImmediatePropagation();e.preventDefault();diPanic()}
+}
 else if(e.key==='Escape'&&openRun&&!$('#dlg').open&&!e.target.matches('input,textarea,select')&&!hkListen&&!kmHere()&&!wTry.on&&!rcOn()){e.preventDefault();e.stopImmediatePropagation();diOpen(false)}
 },true)
 function diBtn(label,action,icon,cl=''){return btn('',action,icon,'diBtn '+cl,label)}
@@ -3056,7 +3136,7 @@ ${diBtn('恢复居中','diDock()','undo') }${diBtn('收起','diOpen(false)','up'
 <div class="diBody">${diBody(a)}</div>
 <div class="diTools flex">${btn(di.block?'恢复触发':'暂停触发','diTrigger()',di.block?'play':'power',di.block?'diGold':'','仅影响新的自动触发')}
 ${a.length?btn(group?'恢复运行':'暂停运行','diBatch()',group?'play':'pause','','仅控制本次批量暂停的任务'):''}
-<span class="grow"></span>${btn('急停','diPanic()','stop','diPanic','停止全部并暂停新触发 · Ctrl + Alt + End')}</div>`}
+<span class="grow"></span>${btn('急停','diPanic()','stop','diPanic','停止全部并暂停新触发 · R + M + T')}</div>`}
 function diPatch(a,b){
 while(a.childNodes.length>b.childNodes.length)a.lastChild.remove()
 Array.from(b.childNodes).forEach((newNode,k)=>{
@@ -3247,7 +3327,7 @@ const gsDefs=[
 [1,'运行默认值','load','加载时间','宏输入 $加载时间 的默认值。',1200,[0,60000,'ms']],
 [1,'调试','speed','调试速度','控制模拟单步自动推进的速度。','1×',['0.5×','1×','2×','4×']],
 [1,'调试','changes','只看变化的变量','调试和运行记录只列出当前步骤改变的值。',false],
-[2,'全局控制','emergency','紧急停止','停止全部运行和录制，同时暂停新触发。','Ctrl + Alt + End','reserved'],
+[2,'全局控制','emergency','紧急停止','停止全部运行和录制，同时暂停新触发。','R + M + T','reserved'],
 [2,'全局控制','pause','暂停或恢复运行','只恢复通过此操作统一暂停的任务。','Ctrl + Alt + P','hot'],
 [2,'全局控制','triggers','暂停或恢复触发','不影响已经启动的任务。','Ctrl + Alt + T','hot'],
 [2,'工作台','open','展开或收起灵动岛','可在模拟桌面中使用。','Ctrl + Alt + I','hot'],
@@ -3900,7 +3980,7 @@ if(k===3){
 window.workspaceStore?.created(i,data.child?p:null)
 for(let j=p;j>=0;j=db[j].p)db[j].fold=false
 ncLeave(i);setContext(true)
-if(k===3&&!t){railState().tool='指令库';openAux('工具')}
+if(k===3&&!t){if(!window.workspaceStore)db[i].storedSteps=true;railState().tool='指令库';openAux('工具')}
 else if(k===3)focusLine(0)
 render();$('aside .nav.on')?.scrollIntoView({block:'nearest'});toast('已创建「'+data.n+'」')}
 $('#app').addEventListener('keydown',e=>{
@@ -4314,7 +4394,7 @@ let r=railState(),m=cur().k===3,attr=r.tab==='属性'
 let label=cmHere()?cm.op||(cm.sel.length?'所选内容':'摘要'):id===14?'设置详情':id===ncId?'预览':id===px.id?'变更摘要':utHere()?id===13?'摘要':'工具结果':rcHere()?'录制设置':m?(cur().v===5?'引用详情':cur().v===3?'运行详情':cur().v===1?'触发属性':cur().v===2?'运行摘要':activeRuns[id]?'调试':bmOn()?'批量编辑':'属性'):'属性'
 return `<div class="railTop flex stRail"><b class="grow clip">${attr?label:r.tab}</b>${[['属性','sliders'],['AI 助手','spark'],['工具','grid']].map(([t,icon])=>btn('',"openAux('"+t+"')",icon,'bare '+(r.tab===t?'stOn':''),t)).join('')}${btn('','railState().wide=!railState().wide;syncRails()',wide?'shrink':'expand','bare',wide?'还原右栏':'展开右栏')+sideButton(true)}</div>`}
 function stMacro(){
-let r=activeRuns[id],d=cur()
+let r=activeRuns[id]||waitRuns.get(id),d=cur()
 return `<div class="stMacro flex">${strip(['编辑','触发','运行设置','运行记录'],d.v===5?4:d.v,j=>j===3?'dbGoHistory()':j===4?'rxOpen()':'tgTab('+j+')')}<div class="grow"></div>
 ${svStatus()}${rx.back&&d.v===0?btn('返回引用','rxReturn()','left','bare rxBack'):''}${d.v===5&&undo[id]?.length?btn('','back(false)','undo','bare','撤销 Ctrl+Z'):''}${d.on?'':btn('已停用','toggle(id)','power','bare','启用宏')}${btn('','stMore()','fcMore','bare','更多操作')+btn(r?'停止':'试运行','run(currentId())',r?'stop':'play','pri')}</div>`}
 function stTools(){if(bmOn())return bmBar();
@@ -5664,7 +5744,7 @@ function tfJump(){let x=tfRows().find(y=>y.uid===tfKey);if(!x)return
 function tfApply(field,value){
  let x=tfRows().find(y=>y.uid===tfKey);if(!x?.r)return
  let {i,r}=x,st=um(i)
- if(field==='key'&&reservedHotkey(value)){tfList();return toast('Ctrl + Alt + End 是全局急停键，不能绑定')}
+ if(field==='key'&&reservedHotkey(value)){tfList();return toast('R + M + T 是全局急停键，不能绑定')}
  if(field==='time'&&!value)return tfList()
  tfUndo={i,r,field,prev:field==='win'?st.tgCfg.window:r[field],uid:tfKey}
  if(field==='win')st.tgCfg.window=value||null;else r[field]=value
@@ -5685,7 +5765,7 @@ function tfBack(){
 
 id=1;trail=[1];selection=anchor=5;mode='A';setContext(true);tgInit()
 
-function reservedHotkey(k){return String(k||'').toLowerCase().replace(/\s/g,'').split('+').sort().join('+')==='alt+ctrl+end'}
+function reservedHotkey(k){return String(k||'').toLowerCase().replace(/\s/g,'').split('+').sort().join('+')==='m+r+t'}
 function shareLog(i,msg){let logs=um(i).tgLogs;logs.unshift([svNow(),msg]);logs.splice(6)}
 function sharePanel(x){
  let wins=[...new Set(['游戏客户端','浏览器','记事本',...tfRows().filter(y=>y.key===x.key&&y.win!=='不限窗口').map(y=>y.win)])]
