@@ -1,0 +1,8 @@
+{
+  "id": "example.restartPause",
+  "label": "按下重启，松开暂停",
+  "actions": [
+    {"kind": "restart"},
+    {"kind": "pause", "release": true}
+  ]
+}

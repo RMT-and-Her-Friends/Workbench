@@ -1,7 +1,0 @@
-.nav-bottom {display:flex;align-items:center;gap:2px;color:var(--soft)}
-.nav-bottom button {flex:1;width:auto;gap:8px;padding:0 9px}
-.nav-bottom [data-role=journal-toggle] {flex:none}
-[data-role=journal-compact] {display:none}
-.collapsed [data-role=journal-compact] {display:inline-flex}
-[data-role^=journal-][data-unread]::after {content:'';width:6px;height:6px;background:#ff9688;border-radius:50%}
-[data-role=journal-toggle][aria-expanded=true], [data-role=journal-compact][aria-expanded=true] {color:var(--accent);background:#8bdbbf10}

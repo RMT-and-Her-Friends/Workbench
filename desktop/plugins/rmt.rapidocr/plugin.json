@@ -1,0 +1,19 @@
+{
+  "id": "rmt.rapidocr",
+  "name": "RMT RapidOCR",
+  "version": "1.0.0",
+  "api": 1,
+  "executable": "node.exe",
+  "args": ["--no-warnings", "main.mjs"],
+  "contributes": {
+    "instructions": [{
+      "id": "recognize",
+      "label": "RMT 文字识别",
+      "section": "识别",
+      "aliases": "RapidOCR OCR sbwz 取字 PP-OCRv6",
+      "help": "使用本地 RapidOCR · PP-OCRv6 tiny 识别图片或窗口中的文字",
+      "input": "image",
+      "output": "text"
+    }]
+  }
+}

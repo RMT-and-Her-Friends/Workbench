@@ -1,5 +1,7 @@
 use super::*;
 
+mod desktop_probe;
+
 fn valid(name: &str, mut args: Value) -> bool {
     args["window_id"] = json!("placeholder");
     parse(name, &args.to_string()).is_ok()

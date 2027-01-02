@@ -6,11 +6,6 @@ on:
     paths-ignore: ['**/*.md', 'docs/**']
   pull_request:
   workflow_dispatch:
-    inputs:
-      plugin:
-        description: '仅验证指定插件（如 task-center）。留空运行完整三平台矩阵'
-        type: string
-        required: false
 
 permissions:
   contents: read
@@ -20,89 +15,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  unit:
-    # One Windows runner owns the required check from selection through testing.
-    name: ${{ github.event_name == 'pull_request' && 'PR CI' || format('unit ({0})', matrix.os) }}
-    # Only the manual matrix has a separate result check for runner capacity.
-    continue-on-error: ${{ github.event_name == 'workflow_dispatch' && !inputs.plugin }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && !inputs.plugin && '["windows-latest","ubuntu-24.04","macos-15-intel"]' || '["windows-latest"]') }}
-    runs-on: ${{ matrix.os }}
+  desktop:
+    name: PR CI
+    runs-on: windows-latest
     timeout-minutes: 30
-    env:
-      RMT_CI_PLUGIN: ${{ inputs.plugin }}
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      RMT_TEST_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+    defaults:
+      run:
+        working-directory: desktop
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          # A single push may contain several commits. Compare both ends.
-          # A PR merge commit has the tested base as its first parent.
-          fetch-depth: ${{ (github.event_name == 'pull_request' || inputs.plugin) && 2 || 0 }}
-      - name: Install Linux desktop dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libgtk-3-dev libwebkit2gtk-4.1-dev
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Select affected tests
-        id: scope
-        if: github.event_name != 'workflow_dispatch' || inputs.plugin
-        run: node tools/verify.mjs --changed --plan
-      - name: Check independent release versions
-        if: steps.scope.outputs.docs_only != 'true'
-        run: node tools/check-release-versions.mjs --contracts enforce
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.scope.outputs.rust != 'false'
-        with:
-          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
-        if: steps.scope.outputs.rust != 'false'
-      - run: npm ci
-        if: steps.scope.outputs.docs_only != 'true'
-      - run: npm test
-        id: tests
-        if: steps.scope.outputs.docs_only != 'true'
-      - name: Verify PR coverage
-        if: always() && github.event_name == 'pull_request'
-        env:
-          PLAN: ${{ steps.scope.outcome }}
-          DOCS_ONLY: ${{ steps.scope.outputs.docs_only }}
-          TESTS: ${{ steps.tests.outcome }}
-        shell: pwsh
-        run: |
-          $result = "$env:PLAN/$env:DOCS_ONLY/$env:TESTS"
-          if ($result -notin 'success/true/skipped','success/false/success') {
-            throw "Missing PR checks ($result)"
-          }
-      - run: npm run build
-        if: github.event_name == 'workflow_dispatch' && !inputs.plugin
-      # PowerShell can consume the separator before npm forwards --debug.
-      - run: npm run test:mcp -- --debug
-        if: github.event_name == 'workflow_dispatch' && !inputs.plugin
-        shell: bash
-
-  result:
-    name: CI result
-    needs: unit
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && !inputs.plugin }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-      checks: read
-    steps:
-      - uses: actions/checkout@v4
         with:
-          persist-credentials: false
-      - name: Verify platform results
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node tools/ci-result.mjs
-
+          workspaces: desktop
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: node --test tests/editor.test.mjs
+      - run: cargo test --locked
+      - run: cargo build --locked
