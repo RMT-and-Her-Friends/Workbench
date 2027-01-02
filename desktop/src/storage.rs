@@ -186,15 +186,24 @@ impl Library {
             .map_err(error)
     }
     pub fn begin(&self, run: &str, item: &Value) -> Result<(), String> {
+        self.begin_with_details(run, item, json!({}))
+    }
+    pub(crate) fn begin_with_details(
+        &self,
+        run: &str,
+        item: &Value,
+        details: Value,
+    ) -> Result<(), String> {
         self.0
             .lock()
             .map_err(error)?
             .execute(
-                "INSERT INTO runs VALUES(?,?,unixepoch('subsec')*1000,'running',?,'{}')",
+                "INSERT INTO runs VALUES(?,?,unixepoch('subsec')*1000,'running',?,?)",
                 params![
                     run,
                     item["id"].as_str().ok_or("缺少宏标识")?,
-                    item.to_string()
+                    item.to_string(),
+                    details.to_string()
                 ],
             )
             .map_err(error)?;

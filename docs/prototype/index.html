@@ -1948,8 +1948,8 @@ function waitMode(i){return db[i]?.storedSteps&&db[i].k===3}
 function waitHistory(i){
  const rows=waitRecords.get(i)||[]
  return '<div class="flex spread"><b>试运行记录</b><small>最近 50 条</small></div>'+ (rows.map(r=>`
- <div class="dbActive" style="margin:8px 0;padding:12px"><div class="flex"><b>${esc(r.result)}</b><span class="grow"></span>${esc(r.source)} · 耗时 ${r.elapsed} ms</div>
- <p>${esc(r.steps.join(' → '))}</p><small>修订 ${r.revision} · 实例 ${esc(r.run)}</small></div>`).join('')||'<p>暂无试运行记录</p>')
+ <div class="dbActive" style="margin:8px 0;padding:12px"><div class="flex"><b>${esc(r.result)}</b><span class="grow"></span>${esc(r.source)} · 耗时 ${r.elapsed==null?'未记录':r.elapsed+' ms'}</div>
+ <p>${r.steps.length?esc(r.steps.join(' → ')):'中断前进度未记录'}</p><small>修订 ${r.revision} · 实例 ${esc(r.run)}</small></div>`).join('')||'<p>暂无试运行记录</p>')
 }
 const waitSafety={blocked:false,ready:true}
 function waitControls(){
@@ -2381,7 +2381,7 @@ if(waitMode(id)){
  const latest=waitRecords.get(id)?.[0],job=waitRuns.get(id)
  if(job)return '<h4>当前试运行</h4><p>'+esc(job.label)+'</p>'+btn('停止','waitStop(id)','stop')
  if(!latest)return uEmptyLog()
- return '<h4>最近一次试运行</h4><p>'+esc(latest.result)+'</p>'+propLine('启动方式',esc(latest.source))+propLine('实际耗时',latest.elapsed+' ms')+propLine('已进入步骤',latest.steps.length+' 步')+btn('返回编辑','tgTab(0)','left','bare')
+ return '<h4>最近一次试运行</h4><p>'+esc(latest.result)+'</p>'+propLine('启动方式',esc(latest.source))+propLine('实际耗时',latest.elapsed==null?'未记录':latest.elapsed+' ms')+propLine('已进入步骤',latest.steps.length?latest.steps.length+' 步':'未记录')+btn('返回编辑','tgTab(0)','left','bare')
 }
 if(!um().dbChosen)return uEmptyLog();
 let r=um().dbChosen,i=um().dbView?um().dbEvent:r.rows.length-1,[k,v,m]=r.rows[i],t=m.trace

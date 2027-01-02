@@ -74,7 +74,11 @@ impl Runtime {
         let run = uuid::Uuid::new_v4().to_string();
         let control = self.claim(id, &run, epoch)?;
         let result = (|| {
-            library.begin(&run, &item)?;
+            library.begin_with_details(
+                &run,
+                &item,
+                json!({"run":run,"source":"手动","revision":revision,"steps":[]}),
+            )?;
             let start = Instant::now();
             let mut steps = Vec::new();
             let mut status = "success";

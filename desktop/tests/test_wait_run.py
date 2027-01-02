@@ -271,6 +271,16 @@ class WaitRun(unittest.TestCase):
             "document.querySelector('main').innerText.includes('暂无试运行记录')"
         )
 
+    def test_interrupted(self):
+        self.change(20000)
+        self.button("试运行")
+        self.until("document.body.innerText.includes('真实运行中')")
+        self.close()
+        self.start()
+        self.button("运行记录")
+        self.until("document.querySelector('main').innerText.includes('真实运行已中断')")
+        self.screenshot("interrupted")
+
     def test_saved_wait(self):
         self.restart()
         self.until("document.body.innerText.includes('1500 ms')")

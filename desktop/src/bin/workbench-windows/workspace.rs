@@ -339,7 +339,16 @@ pub fn wait_history(
         .library(&window)?
         .history(&id, None, 0)?
         .into_iter()
-        .filter_map(|r| r["details"].get("run").map(|_| r["details"].clone()))
+        .filter_map(|r| {
+            let mut details = r["details"].clone();
+            details.get("run")?;
+            match r["status"].as_str()? {
+                "running" => return None,
+                "interrupted" => details["result"] = json!("真实运行已中断"),
+                _ => {}
+            }
+            Some(details)
+        })
         .collect())
 }
 
