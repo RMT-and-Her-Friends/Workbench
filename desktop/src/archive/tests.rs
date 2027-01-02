@@ -236,3 +236,68 @@ fn assignments_and_history_only_collect_image_targets() {
         assert_eq!(package.images.contains_key(&history), expected == 3);
     }
 }
+
+#[test]
+fn trashed_and_draft_calls_keep_their_image_bindings() {
+    let db = library();
+    let image = db
+        .store(&rmt_vision_source::Frame {
+            width: 2,
+            height: 2,
+            x: 0,
+            y: 0,
+            rgba: [10, 20, 30, 255].repeat(4),
+        })
+        .unwrap();
+    let mut doc = db.load().unwrap().document;
+    doc["items"] = json!([
+        {"id":"a","name":"调用方","kind":"macro","steps":[
+            {"id":"c","kind":"call","value":"","callee":"b","bindings":{"pic":image,"note":"a".repeat(64)}}]},
+        {"id":"b","name":"子宏","kind":"macro","variables":[
+            {"id":"pic","name":"图片","type":"image","parameter":true,"value":""},
+            {"id":"note","name":"备注","type":"text","parameter":true,"value":""}
+        ],"steps":[{"id":"r","kind":"return","value":""}]}
+    ]);
+    db.save(0, &doc).unwrap();
+    let mut deleted = doc.clone();
+    deleted["trash"] = json!([{"id":"t","roots":["a","b"],"items":doc["items"]}]);
+    deleted["items"] = json!([]);
+    db.save(1, &deleted).unwrap();
+    let package = unpack(&pack(&db, "backup", &db.backup(false).unwrap()).unwrap()).unwrap();
+    let empty = library();
+    for bytes in package.images.values() {
+        empty.install(bytes).unwrap();
+    }
+    empty
+        .commit(0, &package.payload["document"], Some(&package.payload))
+        .unwrap();
+    let mut restored = empty.load().unwrap().document;
+    restored["items"] = restored["trash"][0]["items"].take();
+    restored["trash"] = json!([]);
+    empty.save(1, &restored).unwrap();
+    crate::engine::Plan::build(&restored, "a").unwrap();
+    assert_eq!(
+        empty.image_bytes(&image).unwrap(),
+        db.image_bytes(&image).unwrap()
+    );
+
+    // Only the last valid caller retains the binding. Both parameters later change types.
+    let mut draft = doc.clone();
+    draft["items"][0]["steps"] = json!([{"id":"bad","kind":"wait","value":"-1"}]);
+    draft["items"][1]["steps"] = json!([{"id":"bad2","kind":"wait","value":"-1"}]);
+    draft["items"][1]["variables"][0]["type"] = json!("text");
+    draft["items"][1]["variables"][1]["type"] = json!("image");
+    empty.save(2, &draft).unwrap();
+    let mut legacy = empty.backup(false).unwrap();
+    for base in legacy["bases"].as_object_mut().unwrap().values_mut() {
+        base.as_object_mut().unwrap().remove("imageParams");
+    }
+    assert_eq!(resources(&legacy).unwrap(), BTreeSet::from([image.clone()]));
+    draft["items"][1]["steps"] = doc["items"][1]["steps"].clone();
+    empty.save(3, &draft).unwrap();
+    assert!(empty.draft_base("b").unwrap().is_null());
+    let backup = empty.backup(false).unwrap();
+    let package = unpack(&pack(&empty, "backup", &backup).unwrap()).unwrap();
+    assert_eq!(package.images.len(), 1);
+    assert!(package.images.contains_key(&image));
+}

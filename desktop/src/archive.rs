@@ -18,7 +18,7 @@ fn error(e: impl std::fmt::Display) -> String {
 }
 type ImageParams<'a> = BTreeSet<(&'a str, &'a str)>;
 
-fn image_params<'a>(items: impl Iterator<Item = &'a Value>) -> ImageParams<'a> {
+pub(crate) fn image_params<'a>(items: impl Iterator<Item = &'a Value>) -> ImageParams<'a> {
     let mut params = BTreeSet::new();
     for item in items {
         let Some(id) = item["id"].as_str() else {
@@ -130,14 +130,67 @@ fn collect(v: &Value, ids: &mut BTreeSet<String>, scope: ImageScope<'_>) {
 fn resources(payload: &Value) -> Result<BTreeSet<String>, String> {
     let mut ids = BTreeSet::new();
     let doc = &payload["document"];
-    let params = image_params(doc["items"].as_array().into_iter().flatten());
+    let trashed = doc["trash"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| entry["items"].as_array().into_iter().flatten());
+    let items = doc["items"].as_array().into_iter().flatten().chain(trashed);
+    let params = image_params(items.clone());
     let scope = ImageScope {
         globals: &doc["globals"],
         locals: &Value::Null,
         params: &params,
     };
     collect(doc, &mut ids, scope);
-    collect(&payload["bases"], &mut ids, scope);
+    if let Some(bases) = payload["bases"].as_object() {
+        let mut legacy = BTreeMap::<u64, Vec<&Value>>::new();
+        for base in bases.values() {
+            if let Some(saved) = base.get("imageParams") {
+                let params: ImageParams<'_> =
+                    serde::Deserialize::deserialize(saved).map_err(error)?;
+                collect(
+                    &base["item"],
+                    &mut ids,
+                    ImageScope {
+                        params: &params,
+                        ..scope
+                    },
+                );
+            } else {
+                let revision = base["revision"].as_u64().ok_or("草稿基准版本无效")?;
+                legacy.entry(revision).or_default().push(&base["item"]);
+            }
+        }
+        // Older bases have no parameter snapshot. Prefer definitions from the same revision.
+        for (revision, callers) in legacy {
+            let definitions = items
+                .clone()
+                .filter(|item| {
+                    item["id"]
+                        .as_str()
+                        .and_then(|id| bases.get(id))
+                        .is_none_or(|base| base["revision"] != revision)
+                })
+                .chain(
+                    bases
+                        .values()
+                        .filter(|base| base["revision"] == revision)
+                        .map(|base| &base["item"]),
+                );
+            let params = image_params(definitions);
+            for caller in callers {
+                collect(
+                    caller,
+                    &mut ids,
+                    ImageScope {
+                        params: &params,
+                        ..scope
+                    },
+                );
+            }
+        }
+    }
     let parse = |column: &Value| {
         serde_json::from_str::<Value>(column.as_str().ok_or("备份字段不完整")?).map_err(error)
     };

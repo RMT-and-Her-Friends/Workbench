@@ -53,9 +53,14 @@ pub(super) fn advance(
             map.remove(id);
         } else if !map.contains_key(id)
             && let Some(valid) = prior
-            && Plan::build(&old, id).is_ok()
+            && let Ok(plan) = Plan::build(&old, id)
         {
-            map.insert(id.to_owned(), json!({"revision":revision,"item":valid}));
+            let mut base = json!({"revision":revision,"item":valid});
+            if plan.items.len() > 1 {
+                // A callee may change its parameter types while this caller remains a draft.
+                base["imageParams"] = json!(crate::archive::image_params(plan.items.values()));
+            }
+            map.insert(id.to_owned(), base);
         }
     }
     for entry in next["trash"].as_array().into_iter().flatten() {
