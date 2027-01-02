@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {renameReferences,duplicate,flatten,groupSteps,moveSteps,selectedRoots,open,close,removeSteps,locate,preparePaste,example} from '../ui/model.ts'
+import {variableSnapshot,restoreVariables,renameReferences,duplicate,flatten,groupSteps,moveSteps,selectedRoots,open,close,removeSteps,locate,preparePaste,example} from '../ui/model.ts'
 
 test('跨宏粘贴循环只补齐引用的局部变量，保留目标已有的定义',()=>{
   const item=example(null)
@@ -275,4 +275,28 @@ test('运行设置引用覆盖默认值、文件夹和宏，单宏导出保留�
   assert.equal(out.items[0].times,'$全局.次数')
   renameReferences(doc,null,globals[0],'轮数')
   assert.equal(doc.defaults.times,'$全局.轮数')
+})
+
+test('变量改名撤销重做同步恢复默认值、文件夹、运行设置和条件',()=>{
+  for(const owner of ['m',null]){
+    const name=owner?'次数':'全局.次数'
+    const guard={kind:'expression',value:'=$'+name+' > 0'}
+    const doc={defaults:{delay:'$全局.次数'},globals:[{name:'次数'}],items:[
+      {id:'f',kind:'folder',name:'目录',limit:'$全局.次数',rules:[{guard:structuredClone(guard)}]},
+      {id:'m',kind:'macro',name:'宏',parent:'f',times:'$'+name,variables:[{name:'次数'}],pins:[name],
+       rules:[{guard:structuredClone(guard)}],quickGuards:{start:guard},steps:[{kind:'wait',value:'$'+name}]}
+    ]}
+    const renamed=structuredClone(doc)
+    const variable=owner?renamed.items[1].variables[0]:renamed.globals[0]
+    renameReferences(renamed,owner,variable,'轮数')
+    variable.name='轮数'
+    const undo=variableSnapshot(doc,renamed,owner)
+    renamed.items[1].interval='999'
+    const restored=structuredClone(renamed)
+    restoreVariables(restored,undo)
+    assert.deepEqual(restored,{...doc,items:[doc.items[0],{...doc.items[1],interval:'999'}]})
+    const redo=variableSnapshot(renamed,restored,owner)
+    restoreVariables(restored,redo)
+    assert.deepEqual(restored,renamed)
+  }
 })

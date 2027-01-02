@@ -1,7 +1,7 @@
 import {Parameter} from './parameter'
 import {outputs} from './system'
 import {defaults} from './variables'
-import {setParameter,inputType} from './model'
+import {setParameter,inputType,variableSnapshot,restoreVariables} from './model'
 import {CoordinateFields,StepWindow} from './tools'
 import {systems,inlineSystem} from './system'
 import {Recorder} from './recorder'
@@ -21,10 +21,6 @@ import {FlowFields,summary} from './flow'
 
 let clipboard:{steps:Step[];variables:Variable[];owner:string}|undefined
 type EditSnapshot={steps:Step[];added?:Variable[];variables?:ReturnType<typeof variableSnapshot>}
-function variableSnapshot(doc:Library,item:Item,global:boolean){
-  const items=global?doc.items.filter(i=>i.kind==='macro'):[item]
-  return {global,globals:doc.globals,items:items.map(({id,steps,variables,pins})=>({id,steps,variables,pins}))}
-}
 let recent:Kind[]=[]
 type Props=Context & {
   recovery?:{revision:number;steps:Step[]}
@@ -75,7 +71,7 @@ export function Editor({doc,edit,record,item,selected,update,instance,debug,side
   }
   function editVariable(global:boolean,action:(d:Library)=>void|false,field?:string){
     edit(d=>{
-      if(action(d)!==false)remember({steps:item.steps,variables:variableSnapshot(doc,item,global)},field)
+      if(action(d)!==false)remember({steps:item.steps,variables:variableSnapshot(doc,d,global?null:item.id)},field)
     })
   }
   function commit(steps:Step[],next?:string,field?:string,added?:Variable[]){
@@ -92,19 +88,17 @@ export function Editor({doc,edit,record,item,selected,update,instance,debug,side
     if(!value)return
     group.current=undefined
     const {steps,added,variables}=value
-    ;(back?redo:undo).current.push({steps:item.steps,added,variables:variables&&variableSnapshot(doc,item,variables.global)})
+    const opposite=(back?redo:undo).current
     pick([])
     tell('')
     if(variables){
       edit(d=>{
-        if(variables.global)d.globals=variables.globals
-        for(const before of variables.items){
-          const macro=d.items.find(i=>i.id===before.id)
-          if(macro)Object.assign(macro,before)
-        }
+        restoreVariables(d,variables)
+        opposite.push({steps:item.steps,variables:variableSnapshot(doc,d,variables.owner)})
       })
       return
     }
+    opposite.push({steps:item.steps,added})
     const vars=item.variables??[]
     update(steps,locate(steps,selected)?.step.id,added?.length?
       back?vars.filter(v=>!added.some(a=>a.id===v.id)):[...vars,...added]:undefined)

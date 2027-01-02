@@ -42,21 +42,61 @@ fn collect_id(s: &str, ids: &mut BTreeSet<String>) {
     }
 }
 
-fn collect(v: &Value, ids: &mut BTreeSet<String>, dynamic: bool, params: &ImageParams<'_>) {
+#[derive(Clone, Copy)]
+struct ImageScope<'a> {
+    globals: &'a Value,
+    locals: &'a Value,
+    params: &'a ImageParams<'a>,
+}
+
+impl ImageScope<'_> {
+    fn is_image(self, name: &str) -> bool {
+        let (defs, plain) = match name.strip_prefix("全局.") {
+            Some(global) => (self.globals, global),
+            None => (self.locals, name),
+        };
+        defs.as_array()
+            .into_iter()
+            .flatten()
+            .any(|v| v["name"] == plain && v["type"] == "image")
+    }
+
+    fn collect_values(self, values: &Value, ids: &mut BTreeSet<String>) {
+        if let Some(map) = values.as_object() {
+            for (name, value) in map {
+                if let Some(raw) = value.as_str()
+                    && self.is_image(name)
+                {
+                    collect_id(raw, ids);
+                }
+            }
+        }
+    }
+}
+
+fn collect(v: &Value, ids: &mut BTreeSet<String>, scope: ImageScope<'_>) {
     match v {
         Value::Array(a) => {
             for v in a {
-                collect(v, ids, dynamic, params)
+                collect(v, ids, scope)
             }
         }
         Value::Object(m) => {
+            let scope = if v["kind"] == "macro" {
+                ImageScope {
+                    locals: &v["variables"],
+                    ..scope
+                }
+            } else {
+                scope
+            };
             for (key, child) in m {
                 if key == "bindings" && matches!(v["kind"].as_str(), Some("call" | "trigger")) {
                     if let (Some(callee), Some(bindings)) =
                         (v["callee"].as_str(), child.as_object())
                     {
                         for (param, value) in bindings {
-                            if params.contains(&(callee, param.as_str()))
+                            if scope.params.contains(&(callee, param.as_str()))
                                 && let Some(raw) = value.as_str()
                             {
                                 collect_id(raw.trim(), ids);
@@ -65,41 +105,74 @@ fn collect(v: &Value, ids: &mut BTreeSet<String>, dynamic: bool, params: &ImageP
                     }
                     continue;
                 }
-                let resource = key == "source"
-                    || key == "value"
-                        && (v["kind"] == "findImage" || v["type"] == "image" || v["kind"] == "set");
-                if !child.is_string() || resource || dynamic {
-                    collect(child, ids, dynamic, params)
+                if let Some(raw) = child.as_str() {
+                    let image = key == "source"
+                        || key == "value"
+                            && match v["kind"].as_str() {
+                                Some("set") => v["variable"]
+                                    .as_str()
+                                    .is_some_and(|name| scope.is_image(name)),
+                                Some("findImage") => true,
+                                _ => v["type"] == "image",
+                            };
+                    if image {
+                        collect_id(raw.trim(), ids);
+                    }
+                } else {
+                    collect(child, ids, scope)
                 }
             }
         }
-        Value::String(s) => collect_id(s, ids),
         _ => (),
     }
 }
+
 fn resources(payload: &Value) -> Result<BTreeSet<String>, String> {
     let mut ids = BTreeSet::new();
-    let params = image_params(
-        payload["document"]["items"]
-            .as_array()
-            .into_iter()
-            .flatten(),
-    );
-    collect(&payload["document"], &mut ids, false, &params);
-    collect(&payload["bases"], &mut ids, false, &params);
-    for (field, cols) in [("runs", &[4, 5][..]), ("values", &[2][..])] {
-        for row in payload[field].as_array().into_iter().flatten() {
-            for &i in cols {
-                let v: Value = serde_json::from_str(row[i].as_str().ok_or("备份字段不完整")?)
-                    .map_err(error)?;
-                if field == "runs" && i == 4 {
-                    let called =
-                        image_params(v["called"].as_object().into_iter().flat_map(|m| m.values()));
-                    collect(&v, &mut ids, false, &called);
-                } else if field == "runs" || row[1] == "image" {
-                    collect(&v, &mut ids, true, &params);
-                }
-            }
+    let doc = &payload["document"];
+    let params = image_params(doc["items"].as_array().into_iter().flatten());
+    let scope = ImageScope {
+        globals: &doc["globals"],
+        locals: &Value::Null,
+        params: &params,
+    };
+    collect(doc, &mut ids, scope);
+    collect(&payload["bases"], &mut ids, scope);
+    let parse = |column: &Value| {
+        serde_json::from_str::<Value>(column.as_str().ok_or("备份字段不完整")?).map_err(error)
+    };
+    for row in payload["values"].as_array().into_iter().flatten() {
+        let value = parse(&row[2])?;
+        if row[1] == "image"
+            && let Some(id) = value.as_str()
+        {
+            collect_id(id, &mut ids);
+        }
+    }
+    for row in payload["runs"].as_array().into_iter().flatten() {
+        let snapshot = parse(&row[4])?;
+        let details = parse(&row[5])?;
+        let called = &snapshot["called"];
+        let params = image_params(called.as_object().into_iter().flat_map(|m| m.values()));
+        let root = ImageScope {
+            locals: &snapshot["variables"],
+            params: &params,
+            ..scope
+        };
+        collect(&snapshot, &mut ids, root);
+        root.collect_values(&details["returns"], &mut ids);
+        for entry in details["trace"].as_array().into_iter().flatten() {
+            let item = entry["macroId"]
+                .as_str()
+                .and_then(|id| called.get(id))
+                .unwrap_or(&snapshot);
+            let frame = ImageScope {
+                locals: &item["variables"],
+                ..root
+            };
+            frame.collect_values(&entry["variables"], &mut ids);
+            frame.collect_values(&entry["output"], &mut ids);
+            collect(&entry["value"], &mut ids, frame);
         }
     }
     Ok(ids)

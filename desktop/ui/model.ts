@@ -143,6 +143,30 @@ export function groupSteps(steps:Step[],ids:Set<string>){
   found.list.splice(found.index,group.length,{id,kind:'group',value:'分组',children:group})
   return {tree,id}
 }
+const expressionSettings=['delay','times','interval','limit','jitter','retries','retryDelay','spread'] as const
+const variableFields=[...expressionSettings,'steps','variables','pins','rules','quickGuards'] as const
+
+export function variableSnapshot(doc:Library,next:Library,owner:string|null){
+  const items=new Map<string,Partial<Item>>()
+  for(const [index,item] of doc.items.entries()){
+    if(owner&&item.id!==owner)continue
+    const after=next.items[index]
+    const changed=variableFields.filter(key=>JSON.stringify(item[key])!==JSON.stringify(after[key]))
+    if(changed.length)items.set(item.id,Object.fromEntries(changed.map(key=>[key,item[key]])))
+  }
+  const defaults=expressionSettings.filter(key=>doc.defaults?.[key]!==next.defaults?.[key])
+  return {owner,globals:doc.globals,items,defaults:Object.fromEntries(defaults.map(key=>[key,doc.defaults?.[key]]))}
+}
+
+export function restoreVariables(doc:Library,snapshot:ReturnType<typeof variableSnapshot>){
+  if(!snapshot.owner)doc.globals=snapshot.globals
+  if(Object.keys(snapshot.defaults).length)Object.assign(doc.defaults??={},snapshot.defaults)
+  for(const item of doc.items){
+    const fields=snapshot.items.get(item.id)
+    if(fields)Object.assign(item,fields)
+  }
+}
+
 export function renameReferences(doc:Library,owner:string|null,v:Variable,next?:string){
   const prefix=owner?'':'全局.'
   const old=prefix+v.name
@@ -156,7 +180,7 @@ export function renameReferences(doc:Library,owner:string|null,v:Variable,next?:
     })
   }
   function settings(item:Settings,label:string){
-    for(const key of ['delay','times','interval','limit','jitter','retries','retryDelay','spread'] as const){
+    for(const key of expressionSettings){
       const value=item[key]
       if(typeof value==='string')item[key]=replaceToken(value,label)
     }

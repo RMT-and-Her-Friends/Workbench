@@ -189,3 +189,50 @@ fn typed_image_bindings_survive_share_and_backup_without_history() {
         }
     }
 }
+
+#[test]
+fn assignments_and_history_only_collect_image_targets() {
+    let db = library();
+    let store = |color| {
+        db.store(&rmt_vision_source::Frame {
+            width: 2,
+            height: 2,
+            x: 0,
+            y: 0,
+            rgba: [color, 10, 20, 255].repeat(4),
+        })
+        .unwrap()
+    };
+    let local = store(1);
+    let global = store(2);
+    let history = store(3);
+    let digest = "a".repeat(64);
+    let mut doc = db.load().unwrap().document;
+    doc["globals"] = json!([
+        {"id":"gi","name":"甲","type":"image","value":""},
+        {"id":"gt","name":"乙","type":"text","value":""}
+    ]);
+    doc["items"] = json!([{"kind":"macro","id":"m","name":"测试","variables":[
+        {"name":"甲","type":"text","value":""},{"name":"乙","type":"image","value":""}
+    ],"steps":[
+        {"kind":"set","id":"a","variable":"甲","value":digest},
+        {"kind":"set","id":"b","variable":"全局.乙","value":digest},
+        {"kind":"set","id":"c","variable":"全局.甲","value":global},
+        {"kind":"loop","id":"d","value":"1","children":[{"kind":"set","id":"e","variable":"乙","value":local}]}
+    ]}]);
+    crate::engine::Plan::build(&doc, "m").unwrap();
+    db.save(0, &doc).unwrap();
+    db.begin("r", &doc["items"][0]).unwrap();
+    db.finish("r","success",json!({"trace":[{"macroId":"m","id":"a","value":digest,
+        "output":{"甲":digest},"variables":{"全局.乙":digest,"乙":history}}],"returns":{"甲":digest}})).unwrap();
+    for (kind, payload, expected) in [
+        ("scheme", json!({"document":doc}), 2),
+        ("backup", db.backup(false).unwrap(), 2),
+        ("backup", db.backup(true).unwrap(), 3),
+    ] {
+        let package = unpack(&pack(&db, kind, &payload).unwrap()).unwrap();
+        assert_eq!(package.images.len(), expected);
+        assert!(package.images.contains_key(&local) && package.images.contains_key(&global));
+        assert_eq!(package.images.contains_key(&history), expected == 3);
+    }
+}
