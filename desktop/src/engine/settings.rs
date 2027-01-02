@@ -47,8 +47,35 @@ pub fn resolved(doc: &Value, id: &str) -> Result<Value, String> {
     Ok(item)
 }
 
-#[derive(Debug)]
+pub(super) fn expressions(item: &Value, vars: &Numbers) -> Result<Value, String> {
+    let mut raw = json!({});
+    let mut fixed = json!({"focus":item["focus"],"target":item["target"]});
+    for key in [
+        "delay",
+        "times",
+        "interval",
+        "limit",
+        "jitter",
+        "retries",
+        "retryDelay",
+        "spread",
+    ] {
+        if let Some(value) = item[key].as_str() {
+            raw[key] = json!(value);
+            if value.contains('$') {
+                crate::expression::validate_number(value, vars)?;
+            } else {
+                fixed[key] = json!(value);
+            }
+        }
+    }
+    Settings::parse(&fixed, vars)?;
+    Ok(raw)
+}
+
+#[derive(Debug, Default)]
 pub(super) struct Settings {
+    pub delay: u64,
     pub times: i64,
     pub interval: u64,
     pub limit: u64,
@@ -78,6 +105,7 @@ impl Settings {
             return Err("坐标浮动应为 0 至 10000 像素".into());
         }
         Ok(Self {
+            delay: time("delay")?,
             retries,
             spread,
             retry_delay: millis(item["retryDelay"].as_str().unwrap_or("200"), vars)?,
@@ -181,10 +209,86 @@ fn individual_fields_and_frozen_plan() {
     let plan = Plan::build(&doc, "m").unwrap();
     doc["items"][2].as_object_mut().unwrap().remove("interval");
     doc["items"][0]["times"] = json!("6");
-    let settings = &plan.programs["m"].settings;
+    let settings = Settings::parse(&plan.programs["m"].expressions, &Numbers::new()).unwrap();
     assert_eq!((settings.times, settings.interval), (2, 1));
     assert!((0..100).all(|_| (8..=12).contains(&settings.vary(10))));
     assert_eq!(resolved(&doc, "m").unwrap()["interval"], "3");
     doc["items"][0]["parent"] = json!("child");
     assert!(resolved(&doc, "m").is_err());
+}
+
+#[test]
+fn each_call_uses_its_parameters_and_current_globals() {
+    struct Probe(Library, usize);
+    impl Host for Probe {
+        fn library(&self) -> Option<&Library> {
+            Some(&self.0)
+        }
+        fn press(&mut self, _: &str, _: &str) -> Result<(), String> {
+            self.1 += 1;
+            Ok(())
+        }
+    }
+    let mut host = Probe(
+        Library::open(&std::env::temp_dir().join(uuid::Uuid::new_v4().to_string())).unwrap(),
+        0,
+    );
+    let mut doc = host.0.load().unwrap().document;
+    doc["globals"] = json!([{"id":"g","name":"额外","value":"0","type":"number"}]);
+    doc["items"] = json!([
+        {"kind":"macro","name":"父宏","id":"a","steps":[
+            {"kind":"call","id":"one","callee":"b","bindings":{"n":"3"}},
+            {"kind":"set","id":"change","variable":"全局.额外","value":"2"},
+            {"kind":"call","id":"two","callee":"b","bindings":{"n":"1"}}
+        ]},
+        {"kind":"macro","name":"子宏","id":"b","times":"=$次数 + $全局.额外","interval":"=3 / $次数",
+         "variables":[{"id":"n","name":"次数","parameter":true,"value":"0","type":"number"}],
+         "steps":[{"kind":"press","id":"p","value":"F"}]}
+    ]);
+    host.0.save(0, &doc).unwrap();
+    let plan = Plan::build(&doc, "a").unwrap();
+    perform(
+        &plan,
+        "a",
+        &Control::default(),
+        false,
+        &mut Trace::default(),
+        Values::new(),
+        &mut host,
+    )
+    .unwrap();
+    assert_eq!(host.1, 6);
+}
+
+#[test]
+fn parameter_deadline_arms_monitor_before_blocking_input() {
+    struct Blocking<'a>(&'a Control);
+    impl Host for Blocking<'_> {
+        fn press(&mut self, _: &str, _: &str) -> Result<(), String> {
+            let start = Instant::now();
+            while !self.0.stop.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err("取消".into())
+        }
+    }
+    let doc = json!({"items":[{"kind":"macro","id":"a","limit":"$时限",
+        "variables":[{"name":"时限","value":"0","parameter":true}],
+        "steps":[{"id":"p","kind":"press","value":"F"}]}]});
+    let plan = Plan::build(&doc, "a").unwrap();
+    let control = Control::default();
+    let start = Instant::now();
+    let args = Values::from([("时限".into(), json!(60))]);
+    let err = perform(
+        &plan,
+        "a",
+        &control,
+        false,
+        &mut Trace::default(),
+        args,
+        &mut Blocking(&control),
+    )
+    .unwrap_err();
+    assert!(err.contains("最长运行时间"));
+    assert!(start.elapsed() < Duration::from_secs(1));
 }

@@ -172,7 +172,7 @@ pub trait Host {
         None
     }
     fn press(&mut self, id: &str, key: &str) -> Result<(), String>;
-    fn input(&mut self, _id: &str, _action: &Value) -> Result<(), String> {
+    fn input(&mut self, _id: &str, _action: &Value, _spread: i64) -> Result<(), String> {
         Err("输入设备不可用".into())
     }
     fn trigger(&mut self, _caller: &str, _id: &str, _args: Values) -> Result<(), String> {

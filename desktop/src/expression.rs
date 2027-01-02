@@ -5,6 +5,7 @@ pub type Numbers = BTreeMap<String, i64>;
 struct Parser<'a> {
     rest: &'a str,
     vars: &'a Numbers,
+    syntax_only: bool,
 }
 impl Parser<'_> {
     fn take(&mut self, c: char) -> bool {
@@ -77,10 +78,12 @@ impl Parser<'_> {
             return self
                 .vars
                 .get(word)
-                .copied()
+                .map(|v| if self.syntax_only { 0 } else { *v })
                 .ok_or_else(|| format!("找不到变量 {word}"));
         }
-        word.parse().map_err(|_| "无效的整数".into())
+        word.parse()
+            .map(|v| if self.syntax_only { 0 } else { v })
+            .map_err(|_| "无效的整数".into())
     }
     fn product(&mut self, depth: usize) -> Result<i64, String> {
         let mut n = self.term(depth)?;
@@ -94,6 +97,7 @@ impl Parser<'_> {
             } else {
                 return Ok(n);
             }
+            .or(self.syntax_only.then_some(0))
             .ok_or("除数为零或数值溢出")?;
         }
     }
@@ -107,12 +111,22 @@ impl Parser<'_> {
             } else {
                 return Ok(n);
             }
+            .or(self.syntax_only.then_some(0))
             .ok_or("数值溢出")?;
         }
     }
 }
 
 pub fn number(source: &str, vars: &Numbers) -> Result<i64, String> {
+    parse_number(source, vars, false)
+}
+
+// Dynamic settings may refer to parameters whose defaults are zero, including divisors.
+pub fn validate_number(source: &str, vars: &Numbers) -> Result<(), String> {
+    parse_number(source, vars, true).map(|_| ())
+}
+
+fn parse_number(source: &str, vars: &Numbers, syntax_only: bool) -> Result<i64, String> {
     let text = source.trim();
     if !text.starts_with(['=', '$']) {
         return text
@@ -122,6 +136,7 @@ pub fn number(source: &str, vars: &Numbers) -> Result<i64, String> {
     let mut p = Parser {
         rest: text.strip_prefix('=').unwrap_or(text),
         vars,
+        syntax_only,
     };
     let n = if text.starts_with('=') {
         p.sum(0)?
@@ -140,7 +155,11 @@ pub fn condition(source: &str, vars: &Numbers) -> Result<bool, String> {
     for disjunct in text.split("||") {
         let mut all = true;
         for clause in disjunct.split("&&") {
-            let mut p = Parser { rest: clause, vars };
+            let mut p = Parser {
+                rest: clause,
+                vars,
+                syntax_only: false,
+            };
             let left = p.sum(0)?;
             let op = ["==", "!=", ">=", "<=", ">", "<"]
                 .into_iter()

@@ -21,9 +21,8 @@ use std::{
 #[derive(Debug)]
 pub struct Program {
     continuous: bool,
-    settings: settings::Settings,
+    expressions: Value,
     nodes: Vec<Node>,
-    delay: String,
     variables: Vars,
     pub needs_window: bool,
 }
@@ -31,11 +30,8 @@ impl Program {
     pub fn repeat_for_trigger(&mut self, count: Option<u32>) {
         self.continuous = count.is_none();
         if let Some(n) = count {
-            self.settings.times = i64::from(n)
+            self.expressions["times"] = json!(n.to_string())
         }
-    }
-    pub fn spread(&self) -> i64 {
-        self.settings.spread
     }
 }
 #[derive(Debug)]
@@ -349,16 +345,14 @@ fn compile(item: &Value) -> Result<Program, String> {
 }
 pub fn prepare(item: &Value, globals: &Value) -> Result<Program, String> {
     let variables = Vars::from_item(item, globals)?;
-    let delay = item["delay"].as_str().unwrap_or("0").to_string();
-    millis(&delay, &variables.numbers)?;
+    let expressions = settings::expressions(item, &variables.numbers)?;
     let mut needs_window = false;
     let nodes = nodes(&item["steps"], &variables, 0, &mut needs_window)?;
     Ok(Program {
         continuous: false,
-        settings: settings::Settings::parse(item, &variables.numbers)?,
+        expressions,
         nodes,
         variables,
-        delay,
         needs_window,
     })
 }
@@ -530,6 +524,7 @@ impl Trace {
 }
 
 struct Execution<'a> {
+    settings: settings::Settings,
     vars: Vars,
     id: &'a str,
     plan: &'a Plan,
@@ -540,13 +535,23 @@ struct Execution<'a> {
 }
 impl Execution<'_> {
     fn invoke(&mut self, args: Values, path: &str) -> Result<(), String> {
+        for (name, value) in args {
+            self.vars.set(&name, value);
+        }
+        if let Some(db) = self.host.library() {
+            db.refresh_globals(&mut self.vars)?
+        }
+        self.settings = settings::Settings::parse(
+            &self.plan.programs[self.id].expressions,
+            &self.vars.numbers,
+        )?;
         let focus = self.host.focus_target(self.id)?;
         let stop_on_loss = self
             .plan
             .items
             .get(self.id)
             .is_some_and(|item| item["focus"] == "stop");
-        let limit = self.plan.programs[self.id].settings.limit;
+        let limit = self.settings.limit;
         let previous = {
             let mut policy = self.control.policy.lock().unwrap();
             let mut deadline = policy.deadline;
@@ -563,7 +568,7 @@ impl Execution<'_> {
                 },
             )
         };
-        let result = self.run_body(args, path);
+        let result = self.run_body(path);
         *self.control.policy.lock().unwrap() = previous;
         self.control.unfocused.store(false, Ordering::Release);
         result
@@ -583,17 +588,9 @@ impl Execution<'_> {
         }
         result
     }
-    fn run_body(&mut self, args: Values, path: &str) -> Result<(), String> {
+    fn run_body(&mut self, path: &str) -> Result<(), String> {
         let program = &self.plan.programs[self.id];
-        for (name, value) in args {
-            self.vars.set(&name, value);
-        }
-        if let Some(db) = self.host.library() {
-            db.refresh_globals(&mut self.vars)?
-        }
-        let settings = &program.settings;
-        self.control
-            .wait(settings.vary(millis(&program.delay, &self.vars.numbers)?))?;
+        self.control.wait(self.settings.vary(self.settings.delay))?;
         if let Some(before) = self
             .plan
             .items
@@ -602,6 +599,7 @@ impl Execution<'_> {
             .filter(|v| !v.is_empty())
         {
             let mut child = Execution {
+                settings: settings::Settings::default(),
                 id: before,
                 plan: self.plan,
                 vars: self.plan.programs[before].variables.clone(),
@@ -613,13 +611,14 @@ impl Execution<'_> {
             child.invoke_child(Values::new(), &format!("{path}开始 → "))?;
         }
         for round in 1i64.. {
-            if !program.continuous && round > settings.times {
+            if !program.continuous && round > self.settings.times {
                 break;
             }
             if round > 1 {
-                self.control.wait(settings.vary(settings.interval))?
+                self.control
+                    .wait(self.settings.vary(self.settings.interval))?
             }
-            let prefix = if !program.continuous && settings.times == 1 {
+            let prefix = if !program.continuous && self.settings.times == 1 {
                 path.into()
             } else {
                 format!("{path}第{round}次 · ")
@@ -696,11 +695,7 @@ impl Execution<'_> {
                     Action::Input(s) => input::resolve(s, &self.vars)?,
                     Action::System(s) => system::resolve(s, &self.vars)?,
                     Action::Vision(s) => crate::vision::resolve(s, &self.vars)?,
-                    Action::Wait(v) => json!(
-                        self.plan.programs[self.id]
-                            .settings
-                            .vary(millis(v, &self.vars.numbers)?)
-                    ),
+                    Action::Wait(v) => json!(self.settings.vary(millis(v, &self.vars.numbers)?)),
                     Action::Repeat(Loop::Times(v), _) => json!(count(v, &self.vars.numbers)?),
                     Action::Repeat(Loop::Forever, _) => json!("无限"),
                     Action::Repeat(Loop::Until(v) | Loop::While(v), _) => json!(v),
@@ -742,11 +737,14 @@ impl Execution<'_> {
                 self.control.before(&entry, self.debug && node.breakpoint)?;
                 match &node.action {
                     Action::Press(k) => self.host.press(self.id, k).map(|_| Flow::Next),
-                    Action::Input(_) => self.host.input(self.id, &value).map(|_| Flow::Next),
+                    Action::Input(_) => self
+                        .host
+                        .input(self.id, &value, self.settings.spread)
+                        .map(|_| Flow::Next),
                     Action::System(s) => self.system(s, &value, &mut entry),
                     Action::Vision(step) => {
                         let name = step["variable"].as_str().ok_or("请选择输出变量")?;
-                        let settings = &self.plan.programs[self.id].settings;
+                        let settings = &self.settings;
                         let mut misses = Vec::new();
                         let output = loop {
                             match self.host.vision(self.id, &value) {
@@ -787,6 +785,7 @@ impl Execution<'_> {
                             self.host.trigger(self.id, &call.id, args)?;
                         } else {
                             let mut child = Execution {
+                                settings: settings::Settings::default(),
                                 id: &call.id,
                                 plan: self.plan,
                                 vars: program.variables.clone(),
@@ -908,6 +907,7 @@ pub fn perform(
 ) -> Result<Values, String> {
     control.debug.lock().unwrap().enabled = debug;
     let mut frame = Execution {
+        settings: settings::Settings::default(),
         id,
         plan,
         vars: plan.programs[id].variables.clone(),
@@ -916,7 +916,10 @@ pub fn perform(
         debug,
         host,
     };
-    if plan.programs.values().any(|p| p.settings.limit > 0)
+    if plan
+        .programs
+        .values()
+        .any(|p| !matches!(p.expressions["limit"].as_str(), None | Some("0")))
         || plan.items.values().any(|item| item["focus"] == "stop")
     {
         control.monitored(|| frame.invoke(args, ""))?;
@@ -1038,7 +1041,7 @@ mod flow_tests {
             assert_eq!(calls, expected);
             assert_eq!(result.is_ok(), times.is_some());
         }
-        assert_eq!(compile(&item).unwrap().settings.times, 7);
+        assert_eq!(compile(&item).unwrap().expressions["times"], "7");
     }
     #[test]
     fn cancel_endless_loop() {

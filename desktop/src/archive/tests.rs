@@ -149,3 +149,43 @@ fn distinguish_text_and_image_and_reject_malformed_preview() {
     doc["items"][0]["panel"] = json!([{"id":"x"}]);
     assert!(check::document(&doc).is_err());
 }
+
+#[test]
+fn typed_image_bindings_survive_share_and_backup_without_history() {
+    let db = library();
+    let store = |color| {
+        db.store(&rmt_vision_source::Frame {
+            width: 2,
+            height: 2,
+            x: 0,
+            y: 0,
+            rgba: [color, 10, 20, 255].repeat(4),
+        })
+        .unwrap()
+    };
+    let a = store(30);
+    let b = store(40);
+    let mut doc = db.load().unwrap().document;
+    doc["items"] = json!([
+        {"id":"a","kind":"macro","name":"调用","steps":[
+            {"id":"s1","kind":"call","value":"","callee":"b","bindings":{"pic":a,"source":"a".repeat(64)}},
+            {"id":"s2","kind":"trigger","value":"","callee":"b","bindings":{"pic":b,"source":"b".repeat(64)}}
+        ]},
+        {"id":"b","kind":"macro","name":"子宏","variables":[
+            {"id":"pic","name":"图片","parameter":true,"type":"image","value":""},
+            {"id":"source","name":"文本","parameter":true,"type":"text","value":""}
+        ],"steps":[{"id":"s3","kind":"return","value":""}]}
+    ]);
+    crate::engine::Plan::build(&doc, "a").unwrap();
+    db.save(0, &doc).unwrap();
+    for (kind, payload) in [
+        ("scheme", json!({"document":doc})),
+        ("backup", db.backup(false).unwrap()),
+    ] {
+        let package = unpack(&pack(&db, kind, &payload).unwrap()).unwrap();
+        assert_eq!(package.images.len(), 2);
+        for id in [&a, &b] {
+            assert_eq!(package.images[id], db.image_bytes(id).unwrap());
+        }
+    }
+}

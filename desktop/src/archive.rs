@@ -16,40 +16,88 @@ const MAX: usize = 256 * 1024 * 1024;
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
-fn collect(v: &Value, ids: &mut BTreeSet<String>, dynamic: bool) {
+type ImageParams<'a> = BTreeSet<(&'a str, &'a str)>;
+
+fn image_params<'a>(items: impl Iterator<Item = &'a Value>) -> ImageParams<'a> {
+    let mut params = BTreeSet::new();
+    for item in items {
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
+        for var in item["variables"].as_array().into_iter().flatten() {
+            if var["parameter"] == true
+                && var["type"] == "image"
+                && let Some(key) = var["id"].as_str().or_else(|| var["name"].as_str())
+            {
+                params.insert((id, key));
+            }
+        }
+    }
+    params
+}
+
+fn collect_id(s: &str, ids: &mut BTreeSet<String>) {
+    if s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()) {
+        ids.insert(s.to_owned());
+    }
+}
+
+fn collect(v: &Value, ids: &mut BTreeSet<String>, dynamic: bool, params: &ImageParams<'_>) {
     match v {
         Value::Array(a) => {
             for v in a {
-                collect(v, ids, dynamic)
+                collect(v, ids, dynamic, params)
             }
         }
         Value::Object(m) => {
             for (key, child) in m {
+                if key == "bindings" && matches!(v["kind"].as_str(), Some("call" | "trigger")) {
+                    if let (Some(callee), Some(bindings)) =
+                        (v["callee"].as_str(), child.as_object())
+                    {
+                        for (param, value) in bindings {
+                            if params.contains(&(callee, param.as_str()))
+                                && let Some(raw) = value.as_str()
+                            {
+                                collect_id(raw.trim(), ids);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let resource = key == "source"
                     || key == "value"
                         && (v["kind"] == "findImage" || v["type"] == "image" || v["kind"] == "set");
                 if !child.is_string() || resource || dynamic {
-                    collect(child, ids, dynamic)
+                    collect(child, ids, dynamic, params)
                 }
             }
         }
-        Value::String(s) if s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()) => {
-            ids.insert(s.clone());
-        }
+        Value::String(s) => collect_id(s, ids),
         _ => (),
     }
 }
 fn resources(payload: &Value) -> Result<BTreeSet<String>, String> {
     let mut ids = BTreeSet::new();
-    collect(&payload["document"], &mut ids, false);
-    collect(&payload["bases"], &mut ids, false);
+    let params = image_params(
+        payload["document"]["items"]
+            .as_array()
+            .into_iter()
+            .flatten(),
+    );
+    collect(&payload["document"], &mut ids, false, &params);
+    collect(&payload["bases"], &mut ids, false, &params);
     for (field, cols) in [("runs", &[4, 5][..]), ("values", &[2][..])] {
         for row in payload[field].as_array().into_iter().flatten() {
             for &i in cols {
                 let v: Value = serde_json::from_str(row[i].as_str().ok_or("备份字段不完整")?)
                     .map_err(error)?;
-                if field != "values" || row[1] == "image" {
-                    collect(&v, &mut ids, field == "runs" && i == 5 || field == "values");
+                if field == "runs" && i == 4 {
+                    let called =
+                        image_params(v["called"].as_object().into_iter().flat_map(|m| m.values()));
+                    collect(&v, &mut ids, false, &called);
+                } else if field == "runs" || row[1] == "image" {
+                    collect(&v, &mut ids, true, &params);
                 }
             }
         }

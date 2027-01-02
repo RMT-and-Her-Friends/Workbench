@@ -493,7 +493,7 @@ impl Host for Job {
         self.bind_target(id)?;
         rmt_input::window_key(&self.windows[id], key, &self.stop.stop)
     }
-    fn input(&mut self, id: &str, action: &Value) -> Result<(), String> {
+    fn input(&mut self, id: &str, action: &Value, spread: i64) -> Result<(), String> {
         let token = self.window_for(id, &action["target"])?;
         if action["operation"] == "pad" {
             if self.pad.is_none() {
@@ -524,12 +524,7 @@ impl Host for Job {
         rmt_input::window_action(
             &token,
             action["operation"].as_str().ok_or("缺少操作")?,
-            crate::tools::coordinates(
-                &token,
-                action,
-                &self.stop.stop,
-                self.plan.programs[id].spread(),
-            )?,
+            crate::tools::coordinates(&token, action, &self.stop.stop, spread)?,
             action["foreground"] == true,
             &self.stop.stop,
         )
