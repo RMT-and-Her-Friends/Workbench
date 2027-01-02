@@ -131,6 +131,7 @@ fn fullscreen_cover(window: tauri::WebviewWindow) -> bool {
 }
 
 fn main() {
+    rmt_desktop::prepare_webview();
     tauri::Builder::default()
         .setup(|app| {
             app.manage(workspace::Store(rmt_desktop::open_library(app)));

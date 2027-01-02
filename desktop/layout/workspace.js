@@ -93,6 +93,18 @@ window.workspaceStore = (() => {
       instruction:descriptor.id,instructionName:descriptor.label,outputType:descriptor.output
     }))
   }
+  function needsLocal(i,row) {
+    const names = db[i].localNames
+    if (!names?.length) return false
+    const {raw,edits} = saveInstruction(row)
+    const step = {...JSON.parse(raw),...edits}
+    function depends(value) {
+      if (typeof value==='string') return names.includes(value) ||
+        (value.match(/\$[\p{L}\p{N}_]+/gu)??[]).some(token=>names.includes(token.slice(1)))
+      return value && typeof value==='object' && Object.values(value).some(depends)
+    }
+    return depends(step)
+  }
   function saveInstruction(row) {
     const [k,,m] = row
     if (!stepIds.has(m.uid)) stepIds.set(m.uid,crypto.randomUUID())
@@ -163,6 +175,7 @@ window.workspaceStore = (() => {
       db[i].fold = w.folded?.includes(row.id) ?? false
       if (macro) {
         db[i].storedSteps = true
+        db[i].localNames = row.localNames
         db[i].s = (row.instructions??[]).map(loadInstruction)
         uPrepare(i)
       }
@@ -312,5 +325,5 @@ window.workspaceStore = (() => {
       await deskWindow.destroy()
     }
   }
-  return {open,restore,created,canCopy,copied,save,extensionRow}
+  return {open,restore,needsLocal,created,canCopy,copied,save,extensionRow}
 })()

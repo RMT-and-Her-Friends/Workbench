@@ -17,6 +17,7 @@ mod tools;
 mod variables;
 mod vision;
 mod webview;
+pub use webview::prepare as prepare_webview;
 pub use storage::{Library, Snapshot};
 use tauri::{Manager, State};
 
