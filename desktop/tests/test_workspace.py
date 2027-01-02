@@ -223,6 +223,27 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("已停用", self.run_js("document.querySelector('main').innerText"))
 
     @unittest.skipUnless(native, "持久化只在工作台验证")
+    def test_local_clipboard(self):
+        rows = self.saved(lambda r: len(r) == 1)
+        rows[0]["value"] = "$基础延时"
+        self.mixed(rows, 0)
+        self.run_js("cur().localNames=['基础延时'];$('#line0 .cmdBody').click();bmAct('copy');bmAct('paste');true")
+        self.assertEqual(self.run_js("S().length"), 4)
+        self.run_js("createNew(false);ncMake();bmAct('paste');true")
+        self.assertIn("局部变量", self.run_js("$('#toast').textContent"))
+        self.assertEqual(self.run_js("S().length"), 0)
+
+    @unittest.skipUnless(native, "持久化只在工作台验证")
+    def test_manual_order(self):
+        self.run_js("cmRoot();cm.sel=cmRows();cmOp('复制',-1);cmCommit();true")
+        self.run_js("""cm.drag=[cmRows()[1]];
+            cmDrop({preventDefault(){},currentTarget:{dataset:{drop:'before'}}},cmRows()[0]);true""")
+        first = "db[cmRows()[0]].n"
+        self.assertEqual(self.run_js(first), "我的自动化 (2)")
+        self.restart()
+        self.assertEqual(self.run_js(first), "我的自动化 (2)")
+
+    @unittest.skipUnless(native, "持久化只在工作台验证")
     def test_copy_tree(self):
         self.run_js("cmRoot();cm.sel=cmRows();cmOp('复制',-1);cmCommit();true")
         self.restart()

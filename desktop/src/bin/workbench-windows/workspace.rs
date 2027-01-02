@@ -120,6 +120,7 @@ fn entries(items: &Value) -> Vec<Value> {
             json!({
                 "id":item["id"], "parent":item["parent"], "kind":item["kind"],
                 "name":item["name"], "enabled":item["enabled"],
+                "localNames":item["variables"].as_array().map(|vars| vars.iter().filter_map(|v|v["name"].as_str()).collect::<Vec<_>>()),
                 "instructions":item["steps"].as_array().map(|rows| rows.iter().map(Value::to_string).collect::<Vec<_>>())
             })
         })

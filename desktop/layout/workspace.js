@@ -93,6 +93,18 @@ window.workspaceStore = (() => {
       instruction:descriptor.id,instructionName:descriptor.label,outputType:descriptor.output
     }))
   }
+  function needsLocal(i,row) {
+    const names = db[i].localNames
+    if (!names?.length) return false
+    const {raw,edits} = saveInstruction(row)
+    const step = {...JSON.parse(raw),...edits}
+    function depends(value) {
+      if (typeof value==='string') return names.includes(value) ||
+        (value.match(/\$[\p{L}\p{N}_]+/gu)??[]).some(token=>names.includes(token.slice(1)))
+      return value && typeof value==='object' && Object.values(value).some(depends)
+    }
+    return depends(step)
+  }
   function saveInstruction(row) {
     const [k,,m] = row
     if (!stepIds.has(m.uid)) stepIds.set(m.uid,crypto.randomUUID())
@@ -158,10 +170,12 @@ window.workspaceStore = (() => {
       const i = add(row.name,-1,macro?3:-1,macro?'手动':'')
       bind(i,row.id,true)
       copySources.set(i,row.id)
+      if (Number.isInteger(layout.ranks?.[row.id])) db[i].rank = layout.ranks[row.id]
       db[i].on = row.enabled!==false
       db[i].fold = w.folded?.includes(row.id) ?? false
       if (macro) {
         db[i].storedSteps = true
+        db[i].localNames = row.localNames
         db[i].s = (row.instructions??[]).map(loadInstruction)
         uPrepare(i)
       }
@@ -245,8 +259,9 @@ window.workspaceStore = (() => {
       binPins[key] = toKeys(bin.pins)
       trash.push({id:key,roots:toKeys(roots),items:bin.all.filter(i=>real.has(i)).map(entry)})
     }
-    const right = {}, positions = {}
+    const right = {}, positions = {}, ranks = {}
     for (const [i,key] of keys) {
+      if (real.has(i) && Number.isInteger(db[i].rank)) ranks[key] = db[i].rank
       if (workRails[i]) right[key] = !workRails[i].hidden
       if (wsPositions[i]) positions[key] = wsPositions[i]
     }
@@ -256,7 +271,7 @@ window.workspaceStore = (() => {
       folded:toKeys(items.filter(i=>db[i].fold)), left:!hiddenLeft,
       leftWidth:widths.left||null,rightWidth:widths.right||null,
       layoutA:{auto:wsAuto,tabPins:toKeys(wsPins),closed:toKeys(wsClosed),
-        pinned:toKeys(pinned),positions,right,binPins}
+        pinned:toKeys(pinned),positions,right,binPins,ranks}
     }
     if (keys.has(id)) workspace.right = !railState().hidden
     return {items:items.map(entry),trash,workspace,copies}
@@ -370,5 +385,5 @@ window.workspaceStore = (() => {
       toast('无法读取运行记录 · '+error)
     }
   }
-  return {open,restore,created,canCopy,copied,save,extensionRow,startWait,stopWait,history,emergency,restoreRuns}
+  return {open,restore,needsLocal,created,canCopy,copied,save,extensionRow,startWait,stopWait,history,emergency,restoreRuns}
 })()

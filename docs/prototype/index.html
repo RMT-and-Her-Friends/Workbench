@@ -4622,10 +4622,10 @@ function bmDrop(src,j,after,p,b){
 function bmAct(op,confirmed=false){
  bmHide();if(!bmReady())return
  let rows=bmRows(),roots=bmRoots(rows),all=bmAll(rows),n=all.length
- if(op==='paste'){if(!bm.clip)return toast('请先复制指令');let end=roots.at(-1);return bmPlace(bm.clip,end?targetAfter(S().indexOf(end)):{p:0,arm:0})}
+ if(op==='paste'){if(!bm.clip)return toast('请先复制指令');if(bm.clipOwner!==id&&bm.clip.some(x=>x[2].needsLocal))return toast('指令依赖局部变量，暂不能粘贴到其他自动化');let end=roots.at(-1);return bmPlace(bm.clip,end?targetAfter(S().indexOf(end)):{p:0,arm:0})}
  if(!n)return toast('请先选择指令')
  if(!confirmed&&(op==='del'||op==='cut')&&rxImpact(all,op))return
- if(op==='copy'||op==='cut'){bm.clip=structuredClone(all);if(op==='copy'){if($('.stTools'))$('.stTools').outerHTML=stTools();return toast('已复制 '+n+' 条 · 在任意宏中按 Ctrl+V 粘贴')}}
+ if(op==='copy'||op==='cut'){bm.clipOwner=id;bm.clip=structuredClone(all);bm.clip.forEach(x=>x[2].needsLocal=window.workspaceStore?.needsLocal(id,x)??x[2].needsLocal);if(op==='copy'){if($('.stTools'))$('.stTools').outerHTML=stTools();return toast('已复制 '+n+' 条 · '+(bm.clip.some(x=>x[2].needsLocal)?'仅限当前自动化':'按 Ctrl+V 粘贴'))}}
  if(op==='dup'){
  if(!bmGroupable(roots))return toast('原位创建副本需要同层连续指令，可使用复制和粘贴')
  return bmPlace(all,targetAfter(S().indexOf(roots.at(-1))))
