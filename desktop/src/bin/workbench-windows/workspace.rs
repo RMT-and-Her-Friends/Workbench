@@ -159,6 +159,8 @@ pub fn save_preferences(
 
 #[derive(Deserialize)]
 pub struct Entry {
+    #[serde(rename = "copyFrom")]
+    copy_from: Option<String>,
     id: String,
     parent: Option<String>,
     name: String,
@@ -203,14 +205,23 @@ fn merge(mut doc: Value, changes: Changes) -> Result<Value, String> {
         if !seen.insert(entry.id.clone()) || entry.name.trim().is_empty() {
             return Err("名称为空或内容标识重复".into());
         }
-        let mut row = if let Some(row) = old.remove(&entry.id) {
+        let mut row = if let Some(row) = old.get(&entry.id).cloned() {
             if row["kind"] != entry.kind {
                 return Err("不允许更改内容类型".into());
             }
             row
         } else {
             uuid::Uuid::parse_str(&entry.id).map_err(|_| "新内容标识无效")?;
-            json!({"id":entry.id,"kind":entry.kind,"steps":[],"parent":null})
+            if let Some(source) = entry.copy_from {
+                let mut copy = old.get(&source).ok_or("复制来源不存在")?.clone();
+                if copy["kind"] != entry.kind {
+                    return Err("复制来源类型不匹配".into());
+                }
+                copy["id"] = json!(entry.id);
+                copy
+            } else {
+                json!({"id":entry.id,"kind":entry.kind,"steps":[],"parent":null})
+            }
         };
         if let Some(instructions) = entry.instructions {
             if entry.kind != "macro" {
@@ -264,7 +275,7 @@ fn merge(mut doc: Value, changes: Changes) -> Result<Value, String> {
         );
         trash.push(group);
     }
-    if !old.is_empty() {
+    if old.keys().any(|id| !seen.contains(id)) {
         return Err("清单缺少已有内容，已阻止覆盖".into());
     }
     doc["items"] = Value::Array(items);
@@ -359,6 +370,23 @@ pub fn wait_history(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_keeps_source_configuration() {
+        let source = json!({"id":"src","kind":"macro","name":"原件","steps":[],"variables":{"基础延时":42},"window":{"opaque":9007199254740993_u64}});
+        let copy = uuid::Uuid::new_v4().to_string();
+        let changes = json!({"items":[source,{"id":copy,"kind":"macro","name":"副本","copyFrom":"src","enabled":false}],"trash":[],"workspace":{}});
+        let saved = merge(
+            json!({"items":[source],"trash":[]}),
+            serde_json::from_value(changes).unwrap(),
+        )
+        .unwrap();
+        let row = &saved["items"][1];
+        assert_eq!(row["variables"], source["variables"]);
+        assert_eq!(row["window"], source["window"]);
+        assert_eq!(row["enabled"], false);
+        assert_eq!(row["id"], copy);
+    }
 
     #[test]
     fn mouse_edits_keep_hidden_parameters() {
