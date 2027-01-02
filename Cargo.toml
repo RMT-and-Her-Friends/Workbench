@@ -1,11 +1,7 @@
 [workspace]
-# Collect the Rust crates actually present in this checkout. The product
-# distribution selects plugins separately and must check its own inventory.
-members = ["crates/*", "packs/*"]
-exclude = [
-    "packs/browser", "packs/build-test", "packs/examples",
-    "packs/island", "packs/macro", "packs/plugin-studio", "packs/plugin-agent", "packs/task-center",
-    "packs/workbench",
+members = [
+    "packs/desktop", "packs/image", "packs/input", "packs/local-path",
+    "packs/ocr-core", "packs/server", "packs/vision", "packs/vision-source", "packs/window",
 ]
 resolver = "3"
 
@@ -13,84 +9,4 @@ resolver = "3"
 license = "MPL-2.0"
 
 [workspace.dependencies]
-rmt-protocol = { path = "crates/protocol" }
-rmt-runtime = { path = "crates/runtime" }
-rmt-service-contract = { path = "crates/service-contract" }
-rmt-tool-contract = { path = "crates/tool-contract" }
 rmcp = { version = "3.17.0", default-features = false }
-
-[package]
-name = "rmt-workbench"
-version = "1.9.0"
-edition = "2024"
-rust-version = "1.92"
-license.workspace = true
-publish = false
-default-run = "rmt-workbench"
-
-[build-dependencies]
-serde_json = "1"
-
-[dependencies]
-rmt-protocol.workspace = true
-rmt-service-contract.workspace = true
-rmt-runtime.workspace = true
-rmt-tool-contract.workspace = true
-aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
-zip = { version = "9.10", default-features = false, features = ["deflate-flate2"] }
-flate2 = { version = "1", features = ["rust_backend"] }
-rmt-local-path = { path = "packs/local-path" }
-regex = "1"
-semver = "1"
-serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
-serde_yaml_ng = "0.10"
-sha2 = "0.11"
-url = "2"
-ureq = { version = "3.6", default-features = false, features = ["rustls"] }
-dunce = "1"
-base64 = "0.23"
-tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "sync", "macros", "io-util", "process"] }
-rmcp = { workspace = true, features = ["client", "transport-child-process"] }
-tao = { version = "0.38", default-features = false, features = ["rwh_06", "x11"] }
-wry = "0.58"
-dirs = "7"
-
-[target.'cfg(windows)'.dependencies]
-rmt-window = { path = "packs/window" }
-windows = { version = "0.62.2", features = [
-    "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Graphics_Gdi",
-    "Win32_Security_Authorization", "Win32_Security_Cryptography",
-    "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_System_SystemInformation",
-    "Win32_System_Com", "Win32_UI_Accessibility", "Win32_System_SystemServices",
-] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-gtk = "0.19"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-block2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAlert", "NSButton", "NSWindow", "block2"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSString"] }
-
-[dev-dependencies]
-syn = { version = "2", features = ["full", "visit"] }
-
-[features]
-sandbox-e2e = []
-distribution-test = ["windows/Win32_System_StationsAndDesktops"]
-architecture-e2e = ["distribution-test"]
-local-package = []
-
-[profile.release]
-lto = "thin"
-codegen-units = 1
-strip = "symbols"
-
-[profile.plugin-trial]
-inherits = "dev"
-debug = 0
