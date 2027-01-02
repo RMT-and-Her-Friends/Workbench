@@ -221,9 +221,11 @@ fn post(t: &Target, recipient: HWND, msg: u32, w: usize, l: LPARAM) -> Result<()
 
 // Keep the original receiver, even if keyboard focus changes during a hold.
 // Cancellation must not suppress an up event after a successful down.
-struct Release {
-    root: HWND,
-    recipient: HWND,
+type Identity = (usize, usize, u32, u32, usize);
+static HOLDERS: crate::holds::Holds<Identity> = crate::holds::Holds::new();
+pub struct Release {
+    root: usize,
+    recipient: usize,
     thread: u32,
     msg: u32,
     w: usize,
@@ -241,10 +243,12 @@ impl Release {
         if thread == 0 {
             return Err(LOST.into());
         }
-        post(t, recipient, down.0, down.1, down.2)?;
+        let root = t.hwnd().0 as usize;
+        let owner = (root, recipient.0 as usize, thread, up.0, up.1);
+        HOLDERS.down(owner, || post(t, recipient, down.0, down.1, down.2))?;
         Ok(Self {
-            root: t.hwnd(),
-            recipient,
+            root,
+            recipient: recipient.0 as usize,
             thread,
             msg: up.0,
             w: up.1,
@@ -253,17 +257,26 @@ impl Release {
         })
     }
 
-    fn finish(&mut self) -> Result<(), String> {
+    fn identity(&self) -> Identity {
+        (self.root, self.recipient, self.thread, self.msg, self.w)
+    }
+    fn receiver(&self) -> HWND {
+        HWND(self.recipient as *mut _)
+    }
+    pub fn finish(&mut self) -> Result<(), String> {
         if self.armed {
-            // The down message can disable or hide a control. Still send
-            // its up message, but never to another window, thread or root.
-            if unsafe { GetWindowThreadProcessId(self.recipient, None) } != self.thread
-                || unsafe { GetAncestor(self.recipient, GA_ROOT) } != self.root
-            {
-                return Err(LOST.into());
-            }
-            unsafe { PostMessageW(Some(self.recipient), self.msg, WPARAM(self.w), self.l) }
-                .map_err(|_| "无法向原控件发送释放消息，请检查目标窗口。")?;
+            HOLDERS.up(self.identity(), || {
+                // The down message can disable or hide a control. Still send
+                // its up message, but never to another window, thread or root.
+                if unsafe { GetWindowThreadProcessId(self.receiver(), None) } != self.thread
+                    || unsafe { GetAncestor(self.receiver(), GA_ROOT) }.0 as usize != self.root
+                {
+                    return Err(LOST.into());
+                }
+                unsafe { PostMessageW(Some(self.receiver()), self.msg, WPARAM(self.w), self.l) }
+                    .map_err(|_| "无法向原控件发送释放消息，请检查目标窗口。")?;
+                Ok(())
+            })?;
             self.armed = false;
         }
         Ok(())
@@ -271,8 +284,40 @@ impl Release {
 }
 impl Drop for Release {
     fn drop(&mut self) {
-        let _ = self.finish();
+        if self.finish().is_err() {
+            HOLDERS.abandon(self.identity())
+        }
     }
+}
+
+pub fn hold_key(token: &str, key: &str, cancel: &AtomicBool) -> Result<Release, String> {
+    let vk = virtual_key(key)?;
+    with_target(token, cancel, |t| {
+        t.verify()?;
+        t.check_size()?;
+        let recipient = keyboard_target(t)?;
+        let tid = unsafe { GetWindowThreadProcessId(recipient, None) };
+        if tid == 0 {
+            return Err(LOST.into());
+        }
+        let scan = unsafe {
+            MapVirtualKeyExW(
+                vk.0.into(),
+                MAPVK_VK_TO_VSC_EX,
+                Some(GetKeyboardLayout(tid)),
+            )
+        };
+        if cancel.load(Ordering::Acquire) {
+            return Err("已停止".into());
+        }
+        let w = vk.0 as usize;
+        Release::press(
+            t,
+            recipient,
+            (WM_KEYDOWN, w, key_flags(scan, false)),
+            (WM_KEYUP, w, key_flags(scan, true)),
+        )
+    })
 }
 
 fn key_flags(scan: u32, up: bool) -> LPARAM {
@@ -341,8 +386,8 @@ fn glide(
             }
         };
         if let Some((release, mask)) = &mut held {
-            let l = coordinates(t, release.recipient, p, false)?;
-            post(t, release.recipient, WM_MOUSEMOVE, *mask, l)?;
+            let l = coordinates(t, release.receiver(), p, false)?;
+            post(t, release.receiver(), WM_MOUSEMOVE, *mask, l)?;
             release.l = l;
         } else {
             let recipient = mouse_target(t, p)?;

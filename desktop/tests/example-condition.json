@@ -1,0 +1,12 @@
+{
+  "id": "example.modifiedWindow",
+  "label": "按住 Ctrl 且窗口存在",
+  "hint": "窗口标题关键字",
+  "test": {
+    "kind": "all",
+    "children": [
+      {"kind": "key", "value": "Ctrl"},
+      {"kind": "window", "value": "@value"}
+    ]
+  }
+}

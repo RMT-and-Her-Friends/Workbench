@@ -280,6 +280,28 @@ fn grayscale(frame: &mut Frame) {
 
 // A batch captures once. Reuse a summed-area table across approximate
 // searches on that frame, but keep the exact-match fast path allocation-free.
+/// Search existing frames without reading a path or capturing another window.
+pub fn match_frame(
+    frame: &Frame,
+    template: &Frame,
+    tolerance: u8,
+    similarity: f64,
+    cancelled: &AtomicBool,
+) -> Result<Value, String> {
+    for image in [frame, template] {
+        if image.width == 0 || image.height == 0 ||
+            u64::from(image.width) * u64::from(image.height) > 32_000_000 ||
+            image.rgba.len() != image.width as usize * image.height as usize * 4 {
+            return Err(INVALID.into());
+        }
+    }
+    if !(0.0 < similarity && similarity <= 1.0) {
+        return Err(INVALID.into());
+    }
+    let mut scan = Scan::new(frame, cancelled, Instant::now() + BUDGET);
+    Pattern::image(template, frame.width, cancelled)?.search(&mut scan, tolerance, similarity, 1)
+}
+
 struct Scan<'a> {
     frame: &'a Frame,
     cancelled: &'a AtomicBool,

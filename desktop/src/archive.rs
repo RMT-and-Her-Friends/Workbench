@@ -1,0 +1,330 @@
+mod check;
+#[cfg(test)]
+mod tests;
+use crate::{Data, runtime::Runtime, shortcuts::Keys, storage::Library};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{Cursor, Read, Write},
+    path::PathBuf,
+    sync::Mutex,
+};
+use tauri::Manager;
+use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+const MAX: usize = 256 * 1024 * 1024;
+fn error(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+fn collect(v: &Value, ids: &mut BTreeSet<String>, dynamic: bool) {
+    match v {
+        Value::Array(a) => {
+            for v in a {
+                collect(v, ids, dynamic)
+            }
+        }
+        Value::Object(m) => {
+            for (key, child) in m {
+                let resource = key == "source"
+                    || key == "value"
+                        && (v["kind"] == "findImage" || v["type"] == "image" || v["kind"] == "set");
+                if !child.is_string() || resource || dynamic {
+                    collect(child, ids, dynamic)
+                }
+            }
+        }
+        Value::String(s) if s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()) => {
+            ids.insert(s.clone());
+        }
+        _ => (),
+    }
+}
+fn resources(payload: &Value) -> Result<BTreeSet<String>, String> {
+    let mut ids = BTreeSet::new();
+    collect(&payload["document"], &mut ids, false);
+    collect(&payload["bases"], &mut ids, false);
+    for (field, cols) in [("runs", &[4, 5][..]), ("values", &[2][..])] {
+        for row in payload[field].as_array().into_iter().flatten() {
+            for &i in cols {
+                let v: Value = serde_json::from_str(row[i].as_str().ok_or("备份字段不完整")?)
+                    .map_err(error)?;
+                if field != "values" || row[1] == "image" {
+                    collect(&v, &mut ids, field == "runs" && i == 5 || field == "values");
+                }
+            }
+        }
+    }
+    Ok(ids)
+}
+fn pack(db: &Library, kind: &str, payload: &Value) -> Result<Vec<u8>, String> {
+    let mut out = ZipWriter::new(Cursor::new(Vec::new()));
+    let ids = resources(payload)?;
+    if ids.len() > 4096 {
+        return Err("资源数超过 4096".into());
+    }
+    let manifest =
+        serde_json::to_vec(&json!({"version":1,"kind":kind,"payload":payload,"resources":ids}))
+            .map_err(error)?;
+    let mut size = manifest.len();
+    if size > MAX {
+        return Err("清单超过 256 MiB".into());
+    }
+    out.start_file(
+        "manifest.json",
+        SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated),
+    )
+    .map_err(error)?;
+    out.write_all(&manifest).map_err(error)?;
+    for id in ids {
+        let data = db.image_bytes(&id)?;
+        size += data.len();
+        if size > MAX {
+            return Err("方案超过 256 MiB".into());
+        }
+        out.start_file(
+            format!("resources/{id}.png"),
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+        )
+        .map_err(error)?;
+        out.write_all(&data).map_err(error)?;
+    }
+    let bytes = out.finish().map_err(error)?.into_inner();
+    if bytes.len() > MAX {
+        return Err("方案超过 256 MiB".into());
+    }
+    Ok(bytes)
+}
+struct Package {
+    token: String,
+    kind: String,
+    payload: Value,
+    images: BTreeMap<String, Vec<u8>>,
+}
+fn unpack(bytes: &[u8]) -> Result<Package, String> {
+    let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(error)?;
+    if zip.len() > 4097
+        || zip.has_duplicate_names()
+        || zip.has_overlapping_entries().map_err(error)?
+    {
+        return Err("归档目录异常".into());
+    }
+    let mut remaining = MAX as u64;
+    let mut manifest = Value::Null;
+    let mut images = BTreeMap::new();
+    for i in 0..zip.len() {
+        let file = zip.by_index(i).map_err(error)?;
+        let name = std::str::from_utf8(file.name_raw())
+            .map_err(error)?
+            .to_owned();
+        let size = file.size();
+        if file.encrypted() || size > remaining {
+            return Err("归档加密或超出大小限制".into());
+        }
+        let mut data = Vec::new();
+        file.take(size + 1).read_to_end(&mut data).map_err(error)?;
+        if data.len() as u64 != size {
+            return Err("归档条目大小不符".into());
+        }
+        remaining -= size;
+        if name == "manifest.json" {
+            manifest = serde_json::from_slice(&data).map_err(error)?
+        } else {
+            let id = crate::vision::digest(&data);
+            if name != format!("resources/{id}.png") {
+                return Err("资源路径或摘要错误".into());
+            }
+            crate::vision::decode(&data)?;
+            images.insert(id, data);
+        }
+    }
+    if manifest["version"] != 1 || !matches!(manifest["kind"].as_str(), Some("scheme" | "backup")) {
+        return Err("不支持的归档版本或类型".into());
+    }
+    let payload = manifest["payload"].take();
+    let ids = resources(&payload)?;
+    if json!(ids) != manifest["resources"] || !ids.iter().eq(images.keys()) {
+        return Err("图片资源清单不完整".into());
+    }
+    check::document(&payload["document"])?;
+    if let Some(bases) = payload.get("bases") {
+        for (id, base) in bases.as_object().ok_or("草稿基准格式错误")? {
+            let mut item = base["item"].clone();
+            if item["kind"] != "macro" || item["id"] != *id || !base["revision"].is_u64() {
+                return Err("草稿基准与宏不匹配".into());
+            }
+            item["parent"] = Value::Null;
+            check::document(&json!({"version":1,"items":[item],"workspace":{"tabs":[]}}))?;
+        }
+    }
+    Ok(Package {
+        token: uuid::Uuid::new_v4().to_string(),
+        kind: manifest["kind"].as_str().unwrap().into(),
+        payload,
+        images,
+    })
+}
+#[derive(Default)]
+pub struct Staging(Mutex<Option<Package>>);
+fn dialog(save: bool, backup: bool) -> Result<Option<PathBuf>, String> {
+    use windows::{
+        Win32::UI::Controls::Dialogs::*,
+        core::{PWSTR, w},
+    };
+    let mut buffer = vec![0u16; 32768];
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: if backup {
+            w!("工作台备份\0*.rmtb\0\0")
+        } else {
+            w!("自动化方案\0*.rmtp\0\0")
+        },
+        lpstrDefExt: if backup { w!("rmtb") } else { w!("rmtp") },
+        lpstrFile: PWSTR(buffer.as_mut_ptr()),
+        nMaxFile: buffer.len() as u32,
+        Flags: OFN_EXPLORER
+            | OFN_NOCHANGEDIR
+            | OFN_PATHMUSTEXIST
+            | if save {
+                OFN_OVERWRITEPROMPT
+            } else {
+                OFN_FILEMUSTEXIST
+            },
+        ..Default::default()
+    };
+    let ok = unsafe {
+        if save {
+            GetSaveFileNameW(&mut dialog)
+        } else {
+            GetOpenFileNameW(&mut dialog)
+        }
+    };
+    if !ok.as_bool() {
+        let code = unsafe { CommDlgExtendedError() }.0;
+        if code != 0 {
+            return Err(format!("文件对话框错误 {code}"));
+        }
+        return Ok(None);
+    }
+    let path = PathBuf::from(
+        String::from_utf16(&buffer[..buffer.iter().position(|&c| c == 0).unwrap()])
+            .map_err(error)?,
+    );
+    if path.extension().and_then(|e| e.to_str()) != Some(if backup { "rmtb" } else { "rmtp" }) {
+        return Err("请使用指定的扩展名".into());
+    }
+    Ok(Some(path))
+}
+
+fn validate_share(source: &Value, scheme: &Value) -> Result<(), String> {
+    // 本机路径和窗口绑定在分享时已清空，校验必须针对原始文档。
+    for item in scheme["items"].as_array().ok_or("缺少方案内容")? {
+        if item["kind"] == "macro" {
+            let id = item["id"].as_str().ok_or("缺少宏标识")?;
+            crate::engine::Plan::build(source, id)
+                .map_err(|e| format!("请先修正所选宏，或改用完整备份。{e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn export_archive(
+    app: tauri::AppHandle,
+    revision: i64,
+    scheme: Option<Value>,
+    history: bool,
+) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let data = app.state::<Data>();
+        let db = data.library()?;
+        let backup = scheme.is_none();
+        if let Some(doc) = &scheme {
+            let snapshot = db.load()?;
+            if snapshot.revision != revision {
+                return Err("自动化库已更新，请重新导出".into());
+            }
+            validate_share(&snapshot.document, doc)?;
+        }
+        let Some(path) = dialog(true, backup)? else {
+            return Ok(None);
+        };
+        let bytes = match scheme {
+            Some(doc) => pack(db, "scheme", &json!({"document":doc}))?,
+            None => pack(db, "backup", &db.backup(history)?)?,
+        };
+        let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+        let mut f = fs::File::create_new(&tmp).map_err(error)?;
+        f.write_all(&bytes).map_err(error)?;
+        f.sync_all().map_err(error)?;
+        drop(f);
+        unpack(&fs::read(&tmp).map_err(error)?)?;
+        fs::rename(tmp, &path).map_err(error)?;
+        Ok(Some(path.display().to_string()))
+    })
+    .await
+    .map_err(error)?
+}
+#[tauri::command]
+pub async fn preview_archive(app: tauri::AppHandle, backup: bool) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move||{
+        let Some(path)=dialog(false,backup)?else{return Ok(Value::Null)};
+        if fs::metadata(&path).map_err(error)?.len()>MAX as u64{return Err("归档过大".into())}
+        let package=unpack(&fs::read(path).map_err(error)?)?;
+        if (package.kind=="backup")!=backup{return Err("类型与操作不一致".into())}
+        let result=json!({"token":package.token,"document":package.payload["document"],"images":package.images.len(),"history":package.payload["runs"].as_array().map(Vec::len)});
+        *app.state::<Staging>().0.lock().unwrap()=Some(package);
+        Ok(result)
+    }).await.map_err(error)?
+}
+#[tauri::command]
+pub fn cancel_archive(stage: tauri::State<Staging>, token: String) -> Result<(), String> {
+    let mut pending = stage.0.lock().map_err(error)?;
+    if pending.as_ref().is_some_and(|p| p.token == token) {
+        *pending = None
+    }
+    Ok(())
+}
+#[tauri::command]
+pub async fn apply_archive(
+    app: tauri::AppHandle,
+    token: String,
+    revision: i64,
+    merged: Option<Value>,
+) -> Result<crate::storage::Snapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let stage = app.state::<Staging>();
+        let mut pending = stage.0.lock().map_err(error)?;
+        let package = pending
+            .as_ref()
+            .filter(|p| p.token == token)
+            .ok_or("请重新选择归档")?;
+        let data = app.state::<Data>();
+        let db = data.library()?;
+        let keys = app.state::<Keys>();
+        let rt = app.state::<Runtime>();
+        let restoring = package.kind == "backup";
+        let document = if restoring {
+            &package.payload["document"]
+        } else {
+            merged.as_ref().ok_or("缺少导入预览")?
+        };
+        check::document(document)?;
+        for bytes in package.images.values() {
+            db.install(bytes)?;
+        }
+        if restoring {
+            rt.restore(|| {
+                db.commit(revision, document, Some(&package.payload))?;
+                keys.suspend();
+                Ok(())
+            })?;
+        } else {
+            db.save(revision, document)?;
+        }
+        keys.refresh(document);
+        *pending = None;
+        db.load()
+    })
+    .await
+    .map_err(error)?
+}

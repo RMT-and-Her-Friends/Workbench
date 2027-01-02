@@ -1,6 +1,7 @@
 //! One invocation owns any pressed keys and buttons until their release.
 mod ahi;
 mod background;
+pub use background::{Release, hold_key};
 mod native;
 pub(crate) use native::recover;
 mod routing;

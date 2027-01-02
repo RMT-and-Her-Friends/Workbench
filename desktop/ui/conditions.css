@@ -1,0 +1,8 @@
+.guards,.guard-node{display:grid;gap:6px;min-width:0;grid-template-columns:minmax(0,1fr)}
+.guard-node{border-left:2px solid color-mix(in srgb,currentColor 20%,transparent);padding:4px 0 4px 7px}
+.guard-line{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+.guards .guard-line select{flex:1;min-width:80px;width:auto}
+.guards .guard-line button{width:auto;padding:4px 7px}
+.guards input,.guards select{min-width:0;width:100%;box-sizing:border-box}
+.guards button[aria-pressed=true]{color:#8262ee;font-weight:600}
+.guards em{overflow-wrap:anywhere}
