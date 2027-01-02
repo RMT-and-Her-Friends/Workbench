@@ -28,6 +28,73 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    // 新工作台只开放固定等待。不可把未经限制的流程交给可发送输入的执行器。
+    pub fn run_wait(
+        &self,
+        library: &crate::Library,
+        id: &str,
+        revision: i64,
+        epoch: u64,
+        progress: impl Fn(Value),
+    ) -> Result<Value, String> {
+        let snapshot = library.launch_snapshot(id)?;
+        if snapshot.revision != revision {
+            return Err("当前修订尚未保存，请重新试运行".into());
+        }
+        let item = resolved(&snapshot.document, id)?;
+        let mut waits = Vec::new();
+        for (index, step) in item["steps"]
+            .as_array()
+            .ok_or("没有可执行步骤")?
+            .iter()
+            .enumerate()
+        {
+            if step["disabled"] == true {
+                continue;
+            }
+            let n = index + 1;
+            if step["kind"] != "wait"
+                || ["children", "alternates"]
+                    .iter()
+                    .any(|key| step[*key].as_array().is_some_and(|v| !v.is_empty()))
+            {
+                return Err(format!("第 {n} 步仅支持固定等待"));
+            }
+            let ms = step["value"]
+                .as_str()
+                .filter(|v| v.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|v| *v <= 3600000)
+                .ok_or_else(|| format!("第 {n} 步等待时间无效"))?;
+            waits.push((n, ms));
+        }
+        if waits.is_empty() {
+            return Err("没有可执行步骤".into());
+        }
+        let run = uuid::Uuid::new_v4().to_string();
+        let control = self.claim(id, &run, epoch)?;
+        let result = (|| {
+            library.begin(&run, &item)?;
+            let start = Instant::now();
+            let mut steps = Vec::new();
+            let mut status = "success";
+            for (n, ms) in waits {
+                steps.push(format!("第 {n} 步 · {ms} ms"));
+                progress(json!({"run":run,"step":n,"ms":ms}));
+                if control.wait(ms).is_err() {
+                    status = "stopped";
+                    break;
+                }
+            }
+            let record = json!({"run":run,"source":"手动","revision":revision,"steps":steps,
+                "elapsed":start.elapsed().as_millis(),"result":if status=="success"{"真实运行已完成"}else if self.epoch.load(Ordering::Acquire)!=epoch {"真实运行已停止 · 急停"}else{"真实运行已停止 · 手动停止"}});
+            library.finish(&run, status, record.clone())?;
+            Ok(record)
+        })();
+        self.remove(id);
+        result
+    }
+
     pub fn restore(&self, apply: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
         let active = self.active.lock().map_err(|e| e.to_string())?;
         if !active.is_empty() {

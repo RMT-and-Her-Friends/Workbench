@@ -275,6 +275,11 @@ window.workspaceStore = (() => {
     try {
       source = await invoke('load_workspace')
       revision = source.revision
+      await window.__TAURI__.event.listen('wait-safety',async ({payload})=>{
+        await syncSafety()
+        if (payload) toast('急停状态未保存 · '+payload)
+      })
+      await syncSafety()
       boot()
       last = JSON.stringify(collect())
       ready = true
@@ -296,5 +301,60 @@ window.workspaceStore = (() => {
       await deskWindow.destroy()
     }
   }
-  return {open,restore,created,save,extensionRow}
+  async function syncSafety() {
+    const safety = await invoke('wait_safety')
+    Object.assign(waitSafety,safety)
+    di.block = safety.blocked
+    waitRefresh()
+    if (ready && safety.blocked) stopAll()
+    if (ready) island()
+  }
+  const emergency = ()=>invoke('emergency_wait').catch(e=>toast(String(e)))
+  const restoreRuns = ()=>invoke('restore_wait').catch(e=>toast(String(e)))
+  function stopWait(i) {
+    const state = waitRuns.get(i)
+    if (!state) return
+    state.cancel = true
+    state.label = '停止中'
+    waitPaint(i)
+    if (state.run) invoke('stop_wait',{run:state.run}).catch(e=>toast(String(e)))
+  }
+  async function startWait(i) {
+    const epoch = waitSafety.epoch
+    const state = {label:'准备运行 · 正在保存'}
+    waitRuns.set(i,state)
+    waitPaint(i)
+    try {
+      if (svLimit(i) || !await save() || svLimit(i) || svErrors(i).length ||
+          JSON.stringify(collect())!==last) throw Error('未保存，已阻止启动')
+      if (state.cancel) throw Error('启动已取消')
+      const progress = new window.__TAURI__.core.Channel()
+      progress.onmessage = ({run,step,ms})=>{
+        if (waitRuns.get(i)!==state) return
+        state.run = run
+        if (state.cancel) return stopWait(i)
+        state.label = '真实运行中 · 第 '+step+' 步 · 等待 '+ms+' ms'
+        waitPaint(i)
+      }
+      const record = await invoke('run_wait',{id:keys.get(i),revision,epoch,progress})
+      waitDone(i,record)
+    } catch(error) {
+      waitRuns.delete(i)
+      waitResults.set(i,String(error))
+      waitPaint(i)
+      toast(String(error))
+    }
+  }
+  async function history(i) {
+    const before = waitRecords.get(i)
+    try {
+      const rows = await invoke('wait_history',{id:keys.get(i)})
+      if (before!==waitRecords.get(i)) return
+      waitRecords.set(i,rows)
+      if (id===i && cur().v===3) render()
+    } catch(error) {
+      toast('无法读取运行记录 · '+error)
+    }
+  }
+  return {open,restore,created,save,extensionRow,startWait,stopWait,history,emergency,restoreRuns}
 })()

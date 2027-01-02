@@ -488,7 +488,7 @@ impl Control {
             std::thread::sleep(Duration::from_millis(12));
         }
     }
-    fn wait(&self, ms: u64) -> Result<(), String> {
+    pub(crate) fn wait(&self, ms: u64) -> Result<(), String> {
         let mut left = Duration::from_millis(ms);
         loop {
             self.check()?;

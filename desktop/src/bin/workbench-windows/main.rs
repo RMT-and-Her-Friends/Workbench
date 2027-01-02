@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod emergency;
 mod workspace;
 
 use tauri::Manager;
@@ -133,18 +134,29 @@ fn fullscreen_cover(window: tauri::WebviewWindow) -> bool {
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
+            app.manage(rmt_desktop::Runtime::default());
             app.manage(workspace::Store(rmt_desktop::open_library(app)));
+            emergency::install(app.handle());
             tray(app)
         })
         .invoke_handler(tauri::generate_handler![
             dock_island,
             fullscreen_cover,
             workspace::load_workspace,
+            emergency::wait_safety,
+            emergency::emergency_wait,
+            emergency::restore_wait,
+            workspace::run_wait,
+            workspace::stop_wait,
+            workspace::wait_history,
             workspace::save_preferences,
             workspace::save_workspace
         ])
         .on_window_event(|window, event| match (window.label(), event) {
-            ("layout", tauri::WindowEvent::Destroyed) => window.app_handle().exit(0),
+            ("layout", tauri::WindowEvent::Destroyed) => {
+                window.state::<rmt_desktop::Runtime>().drain();
+                window.app_handle().exit(0)
+            }
             ("island", tauri::WindowEvent::CloseRequested { api, .. }) => {
                 api.prevent_close();
                 restore(window.app_handle());
